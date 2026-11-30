@@ -434,6 +434,19 @@ jobs:
           cp -r client/resources /tmp/out/ 2>/dev/null || true
           cp client/dictionaries/*.dic /tmp/out/ 2>/dev/null || true
 
+      - name: Exercise companion FPGA diagnostics
+        run: |
+          python3 tools/pm3_client_smoke.py --binary /tmp/out/linux/proxmark3 \
+            --output "$RUNNER_TEMP/pm3-client-smoke"
+
+      - name: Preserve client smoke evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pm3-smoke-linux
+          path: ${{ runner.temp }}/pm3-client-smoke/
+          if-no-files-found: ignore
+
       - name: Upload
         uses: actions/upload-artifact@v7
         with:
@@ -488,12 +501,24 @@ jobs:
           python3 "$GITHUB_WORKSPACE/tools/pm3_build_contract.py" client \
             --source /tmp/pm3 --commit "$PM3_COMMIT" --tag "$PM3_TAG" \
             --binary client/proxmark3.exe --output "$GITHUB_WORKSPACE/client-out/windows/pm3_client_build.json"
-          # Bundle MinGW runtime DLLs
-          for dll in libgcc_s_seh-1.dll libstdc++-6.dll libwinpthread-1.dll \
-                     libreadline8.dll libtermcap-0.dll libjansson-4.dll \
-                     libbz2-1.dll liblz4.dll zlib1.dll; do
-            find /mingw64/bin -name "$dll" -exec cp {} $GITHUB_WORKSPACE/client-out/windows/ \; 2>/dev/null
-          done
+          python3 "$GITHUB_WORKSPACE/tools/pm3_windows_bundle.py" \
+            --binary "$GITHUB_WORKSPACE/client-out/windows/proxmark3.exe" \
+            --mingw-bin "$(cygpath -m /mingw64/bin)" \
+            --objdump "$(cygpath -m /mingw64/bin/objdump.exe)"
+
+      - name: Exercise packaged Windows client without MinGW on PATH
+        run: |
+          python3 "$GITHUB_WORKSPACE/tools/pm3_client_smoke.py" \
+            --binary "$GITHUB_WORKSPACE/client-out/windows/proxmark3.exe" \
+            --output "$RUNNER_TEMP/pm3-client-smoke"
+
+      - name: Preserve client smoke evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pm3-smoke-windows
+          path: ${{ runner.temp }}/pm3-client-smoke/
+          if-no-files-found: ignore
 
       - name: Upload
         uses: actions/upload-artifact@v7
@@ -532,6 +557,19 @@ jobs:
           python3 "$GITHUB_WORKSPACE/tools/pm3_build_contract.py" client \
             --source /tmp/pm3 --commit "$PM3_COMMIT" --tag "$PM3_TAG" \
             --binary client/proxmark3 --output "/tmp/out/macos/pm3_client_build.json"
+
+      - name: Exercise companion FPGA diagnostics
+        run: |
+          python3 tools/pm3_client_smoke.py --binary /tmp/out/macos/proxmark3 \
+            --output "$RUNNER_TEMP/pm3-client-smoke"
+
+      - name: Preserve client smoke evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pm3-smoke-macos
+          path: ${{ runner.temp }}/pm3-client-smoke/
+          if-no-files-found: ignore
 
       - name: Upload
         uses: actions/upload-artifact@v7

@@ -90,6 +90,30 @@ do not certify all upstream behavior, RF protocols, USB operation, companion
 DLL availability or firmware flashing. Host/QEMU and targeted physical
 acceptance remain separate evidence.
 
+## Executable companion checks
+
+Each desktop build also runs `tools/pm3_client_smoke.py` against the built
+executable over a loopback TCP connection. The fixture implements the v4.23346
+capabilities-v11 handshake and answers `hw version`. The client must accept
+`3s100evq100` and retain the mismatch warning for both `2s30vq100` and
+`2s50vq144`. The complete handshake, version/processor output and clean exit
+are required; exit zero or the absence of a warning alone cannot pass.
+Logs and client hashes are retained in the `pm3-smoke-*` build artifacts.
+Protocol changes require updating this fixture against the new upstream source.
+
+Windows bundles are assembled from the executable's actual PE imports,
+recursively including MinGW dependencies and failing on unresolved imports.
+The smoke child process receives only the bundle and Windows system directories
+on PATH, so the build toolchain cannot supply a DLL omitted from the download.
+This caught zlib 1.4 importing `libz-1.dll` while the old fixed list shipped only
+`zlib1.dll`. The factory/no-flash bundle is unchanged.
+
+The same smoke helper can run the ARM device client with `--qemu` and
+`--sysroot`; the caller must supply its matching ARM runtime libraries, for
+example through `QEMU_SET_ENV=LD_LIBRARY_PATH=...`. It does not execute the
+Proxmark firmware or emulate RF/USB. Full package QEMU flows remain a separate
+check. See the [issue #136 investigation](reviews/2026-11-30-issue-136.md).
+
 ## When upstream changes
 
 1. Keep the failing run, selected tag/commit and named failed contract.
