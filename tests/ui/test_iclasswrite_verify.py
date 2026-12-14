@@ -59,3 +59,78 @@ def test_verify_mismatch_space_before_0x(monkeypatch, dump_file):
 def test_verify_unparseable_readback_rejected(monkeypatch, dump_file):
     content = 'hf iclass rdbl failed: no tag found'
     assert run_verify(monkeypatch, dump_file, content) == -1
+
+
+KEY_A = 'A' * 16
+KEY_B = 'B' * 16
+DEFAULT_KEY = '2020666666668888'
+WRBL = 'hf iclass wrbl --blk 7 -d 0000000006C804C9 -k '
+RDBL = 'hf iclass rdbl --blk 07 -k '
+
+
+class RecordingExecutor:
+    def __init__(self, content=''):
+        self._content = content
+        self.commands = []
+
+    def startPM3Task(self, cmd, timeout):
+        self.commands.append(cmd)
+        return 0
+
+    def getPrintContent(self):
+        return self._content
+
+    def hasKeyword(self, keyword):
+        return True
+
+
+def run_write(monkeypatch, infos, bundle):
+    executor = RecordingExecutor()
+    monkeypatch.setattr(iclasswrite, 'executor', executor)
+    monkeypatch.setattr(iclasswrite, 'getNeedWriteBlock', lambda typ: [7])
+    assert iclasswrite.write(infos, bundle) == 1
+    return executor.commands
+
+
+def test_write_infos_key_wins(monkeypatch, dump_file):
+    cmds = run_write(monkeypatch, {'type': 17, 'key': KEY_A},
+                     {'file': dump_file, 'key': KEY_B})
+    assert cmds == [WRBL + KEY_A]
+
+
+def test_write_bundle_key_fallback(monkeypatch, dump_file):
+    cmds = run_write(monkeypatch, {'type': 17},
+                     {'file': dump_file, 'key': KEY_B})
+    assert cmds == [WRBL + KEY_B]
+
+
+def test_write_default_key_fallback(monkeypatch, dump_file):
+    cmds = run_write(monkeypatch, {'type': 17}, dump_file)
+    assert cmds == [WRBL + DEFAULT_KEY]
+
+
+def run_verify_key(monkeypatch, infos, bundle):
+    content = ' block   7/0x07 : 00 00 00 00 06 C8 04 C9'
+    executor = RecordingExecutor(content)
+    monkeypatch.setattr(iclasswrite, 'hficlass', None)
+    monkeypatch.setattr(iclasswrite, 'executor', executor)
+    monkeypatch.setattr(iclasswrite, 'getNeedWriteBlock', lambda typ: [7])
+    assert iclasswrite.verify(infos, bundle) == 1
+    return executor.commands
+
+
+def test_verify_infos_key_wins(monkeypatch, dump_file):
+    cmds = run_verify_key(monkeypatch, {'type': 17, 'key': KEY_A},
+                          {'file': dump_file, 'key': KEY_B})
+    assert cmds == [RDBL + KEY_A]
+
+
+def test_verify_bundle_key_fallback(monkeypatch, dump_file):
+    cmds = run_verify_key(monkeypatch, {'type': 17},
+                          {'file': dump_file, 'key': KEY_B})
+    assert cmds == [RDBL + KEY_B]
+
+
+def test_verify_default_key_fallback(monkeypatch, dump_file):
+    cmds = run_verify_key(monkeypatch, {'type': 17}, dump_file)
+    assert cmds == [RDBL + DEFAULT_KEY]
