@@ -367,11 +367,13 @@ def verify(infos, bundle):
         # `/0x..` infix) nor legacy blocks ≥10 (regex used `[0-9a-fA-F]`
         # which accepted hex, but the `\s*:` split failed on iceman). See
         # divergence_matrix.md "hf iclass rdbl" (line 493, Systemic #4).
-        m = re.search(r'(?:block\s+\d+/0x[0-9A-Fa-f]+|block\s+\d+)\s*:\s+([A-Fa-f0-9 ]+)',
+        m = re.search(r'(?:block\s+\d+\s*/0x[0-9A-Fa-f]+|block\s+\d+)\s*:\s+([A-Fa-f0-9 ]+)',
                       content)
         if m:
             read_data = m.group(1).strip().replace(' ', '').upper()
             if read_data != expected.upper():
                 return -1
+        else:
+            return -1
 
     return 1
