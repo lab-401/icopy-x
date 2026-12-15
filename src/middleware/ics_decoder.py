@@ -480,29 +480,51 @@ def parse_block(text, raw_bytes=None):
         result['bit_length'] = len(result['bits'])
     result.pop('bit', None)
 
+    formats = {
+        26: ('H10301 (26-bit)', (1, 9), (9, 25)),
+        34: ('Kantech/Corporate 1000 (34-bit)', (1, 17), (17, 33)),
+        35: ('Corporate 1000 (35-bit)', (1, 14), (14, 34)),
+        37: ('Corporate 1000 (37-bit)', (1, 18), (18, 36)),
+        48: ('Corporate 1000 (48-bit)', (2, 24), (24, 47)),
+        56: ('Avigilon (56-bit)', (1, 21), (21, 55)),
+    }
+    bit_length = result.get('bit_length')
+
     raw_blk7 = result.get('raw_blk7', '').replace(' ', '')
     if re.fullmatch(r'[0-9A-Fa-f]{16}', raw_blk7) and int(raw_blk7, 16) != 0:
         result['derived_legacy'] = {'blk7': raw_blk7.upper(), 'source': 'decoder_reported'}
         result['blk7'] = raw_blk7.upper()
 
-    if result.get('bit_length') == 26:
-        reported_fc = result.get('reported_fc', '')
-        reported_id = result.get('reported_id', '')
-        if reported_fc.isdigit() and reported_id.isdigit():
-            fc, card_id = int(reported_fc), int(reported_id)
-            frame = result.get('wiedata', '')
-            if (0 <= fc <= 255 and 0 <= card_id <= 65535 and (fc or card_id) and
-                    re.fullmatch(r'[01]{26}', frame) and
-                    int(frame, 2) == calculate_wiegand26_parity(fc, card_id)):
-                result.update(fc=fc, id=card_id, raw=hex(int(frame, 2)),
-                              format='H10301 (26-bit)', status='decoded')
-        if result['status'] != 'decoded':
-            for field, parser in (('sio_pacs', parse_sio_pacs), ('hex', parse_sio_pacs)):
-                parsed = parser(result.get(field), bit_length=26)
-                if parsed['valid']:
-                    result.update(fc=parsed['fc'], id=parsed['cn'],
-                                  raw=parsed['raw_26bit'], format='H10301 (26-bit)', status='decoded')
-                    break
+    if bit_length is not None and bit_length not in formats:
+        result['format'] = 'Unknown {}-bit'.format(bit_length)
+        return result
+
+    wiedata = result.get('wiedata')
+    if bit_length in formats and isinstance(wiedata, str) and wiedata:
+        format_name, fc_slice, id_slice = formats[bit_length]
+        if re.fullmatch(r'[01]+', wiedata) and len(wiedata) == bit_length:
+            raw_value = int(wiedata, 2)
+            fc_value = int(wiedata[fc_slice[0]:fc_slice[1]], 2)
+            card_id = int(wiedata[id_slice[0]:id_slice[1]], 2)
+            valid = True
+            if 'reported_fc' in result:
+                valid = (result['reported_fc'].isdigit() and
+                         int(result['reported_fc']) == fc_value)
+            if valid and 'reported_id' in result:
+                valid = (result['reported_id'].isdigit() and
+                         int(result['reported_id']) == card_id)
+            if valid:
+                result.update(format=format_name, status='decoded',
+                              fc=fc_value, id=card_id, raw=hex(raw_value))
+        return result
+
+    if bit_length == 26:
+        for field in ('sio_pacs', 'hex'):
+            parsed = parse_sio_pacs(result.get(field), bit_length=26)
+            if parsed['valid']:
+                result.update(fc=parsed['fc'], id=parsed['cn'],
+                              raw=parsed['raw_26bit'], format='H10301 (26-bit)', status='decoded')
+                break
     return result
 
 
