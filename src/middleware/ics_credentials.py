@@ -62,8 +62,16 @@ def validated_h10301(capture):
         return False
     if not (isinstance(frame, str) and len(frame) == 26 and
             set(frame) <= {'0', '1'} and
+            int(frame[1:9], 2) == fc and int(frame[9:25], 2) == card_id and
             fields.get('wiedata') == frame and
-            fields.get('fc') == str(fc) and fields.get('id') == str(card_id)):
+            fields.get('fc') in (None, str(fc)) and
+            fields.get('id') in (None, str(card_id))):
+        return False
+    try:
+        import ics_decoder
+        if ics_decoder.calculate_wiegand26_parity(fc, card_id) != int(frame, 2):
+            return False
+    except (ImportError, ValueError):
         return False
     verified = _verified_source(capture)
     return bool(verified and verified.get('status') == 'decoded' and

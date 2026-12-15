@@ -9864,18 +9864,16 @@ class ICSDecoderActivity(IClassSEActivity):
     STATE_DECODED = 'decoded'
     STATE_SAVED = 'saved'
     STATE_SAVED_ACTIONS = 'saved_actions'
-    STATE_DETAILS = 'details'
     STATE_NAMING = 'naming'
     STATE_DELETE = 'delete'
 
     def __init__(self, bundle=None):
         self._menu = None
-        self._info_view = None
         self._menu_actions = []
         self._keyboard = None
         self._saved_records = []
         self._selected_record = None
-        self._details_origin = None
+        self._selectable_action = None
         self._write_origin = None
         self._credential_store = None
         super().__init__(bundle)
@@ -9890,15 +9888,14 @@ class ICSDecoderActivity(IClassSEActivity):
         if self._menu is not None:
             self._menu.hide()
             self._menu = None
-        if self._info_view is not None:
-            self._info_view.hide()
-            self._info_view = None
+        self._menu_actions = []
+        self._selectable_action = None
         if self._keyboard is not None:
             self._keyboard.hide()
             self._keyboard = None
 
-    def _show_options(self, state, title, options, subtitle=None, details=None):
-        from lib.widget import ConsoleView, ListView
+    def _show_options(self, state, title, options):
+        from lib.widget import ListView
         self._hide_menu()
         self._state = state
         self._clear_canvas()
@@ -9906,31 +9903,86 @@ class ICSDecoderActivity(IClassSEActivity):
         self.setLeftButton('Back')
         self.setRightButton('Select')
         canvas = self.getCanvas()
-        if subtitle:
-            self._info_view = ConsoleView(canvas, y=42, height=64 if details else 32)
-            self._info_view.addText('\n'.join([subtitle] + (details or [])))
-            self._info_view._scroll_offset = 0
-            self._info_view.show()
-        y = 110 if details else (80 if subtitle else 40)
-        height = 22 if details else (30 if subtitle else 40)
-        self._menu = ListView(canvas, xy=(0, y), item_height=height)
+        self._menu = ListView(canvas, xy=(0, 40), item_height=40)
         self._menu.setDisplayItemMax(4)
         self._menu.setItems([label for label, action in options])
         self._menu_actions = [action for label, action in options]
         self._menu.show()
 
-    def _show_info(self, state, title, lines):
-        from lib.ics_info_view import ICSInfoView
+    def _credential_lines(self, capture):
+        import ics_credentials
+        lines = []
+        fmt = capture.get('format') or 'Unknown/Unsupported'
+        bit = capture.get('bit_length')
+        suffix = ' ({}-bit)'.format(bit) if bit else None
+        if suffix and fmt.endswith(suffix) and not fmt.startswith('Unknown'):
+            fmt = fmt[:-len(suffix)]
+        if bit:
+            lines.append('{}: {}bit'.format(fmt, bit))
+        else:
+            lines.append(fmt)
+        fc_value = capture.get('reported_fc')
+        if fc_value in (None, ''):
+            fc_value = capture.get('fc')
+        id_value = capture.get('reported_id')
+        if id_value in (None, ''):
+            id_value = capture.get('id')
+        if fc_value is not None or id_value is not None:
+            lines.append('FC: {} ID: {}'.format(
+                '?' if fc_value is None else fc_value,
+                '?' if id_value is None else id_value))
+        legacy = ics_credentials.legacy_block(capture)
+        if legacy:
+            lines.append('Blk7: {}'.format(legacy))
+        validated = ics_credentials.validated_h10301(capture)
+        if legacy and validated:
+            write_label = 'LF+HF'
+        elif legacy:
+            write_label = 'HF legacy'
+        elif validated:
+            write_label = 'LF'
+        else:
+            write_label = 'Save only'
+        lines.append('Write: {}'.format(write_label))
+        return lines, bool(legacy or validated)
+
+    def _render_credential_screen(self, state, title, selectable_label,
+                                  selectable_action, status_line=None):
+        capture = self._source_data or {}
+        lines, can_write = self._credential_lines(capture)
+        verify_mode = (state == self.STATE_RESULT and self._last_write_ok and
+                       self._verify_success is not True)
         self._hide_menu()
         self._state = state
+        self._selectable_action = selectable_action
         self._clear_canvas()
         self.setTitle(title)
         self.setLeftButton('Back')
-        self.setRightButton('')
-        self._info_view = ICSInfoView(self.getCanvas())
-        self._info_view.addText('\n'.join(str(line) for line in lines))
-        self._info_view._scroll_offset = 0
-        self._info_view.show()
+        if verify_mode:
+            self.setRightButton('Verify', active=True)
+        else:
+            self.setRightButton('Write', active=can_write)
+        canvas = self.getCanvas()
+        y = 48
+        if status_line:
+            canvas.create_text(
+                120, y, text=status_line, fill='#333333',
+                font=resources.get_font(14), anchor='center',
+                tags='_ics_status')
+            y += 20
+        for line in lines:
+            canvas.create_text(
+                8, y, text=line, fill='#000000',
+                font=resources.get_font(14), anchor='nw',
+                tags='_ics_card_info')
+            y += 20
+        canvas.create_rectangle(
+            0, y - 2, 240, y + 26, fill='#333333', outline='#333333',
+            tags='_ics_prompt')
+        canvas.create_text(
+            8, y + 2, text=selectable_label, fill='white',
+            font=resources.get_font(14), anchor='nw',
+            tags='_ics_card_info')
 
     def _show_home(self):
         self._show_options(self.STATE_HOME, 'iCS Decoder', [
@@ -9979,36 +10031,8 @@ class ICSDecoderActivity(IClassSEActivity):
         self._start_poll()
 
     def _show_decoded(self):
-        import ics_credentials
-        capture = self._source_data or {}
-        status = capture.get('status')
-        if status == 'decoded':
-            summary = capture.get('format', 'Source decoded')
-        elif status == 'malformed':
-            summary = 'Malformed response'
-        elif status == 'decoder_error':
-            self._show_options(self.STATE_DECODED, 'Decoder Error', [
-                ('Retry Read', 'retry'),
-                ('View Details', 'details'),
-                ('Back', 'back'),
-            ], 'Decoder read failed')
-            return
-        else:
-            summary = 'Unknown/Unsupported'
-        details = []
-        if 'fc' in capture and 'id' in capture:
-            details.append('FC: {}  ID: {}'.format(capture['fc'], capture['id']))
-        elif capture.get('bit_length'):
-            details.append('Bit length: {}'.format(capture['bit_length']))
-        legacy = capture.get('derived_legacy') or {}
-        if legacy.get('blk7'):
-            details.append('Legacy BLK7: {}'.format(legacy['blk7']))
-        options = [('Save Credential', 'save')]
-        if ics_credentials.can_write(capture):
-            options.append(('Write Credential', 'write'))
-        options.extend([('View Details', 'details'), ('Back', 'back')])
-        self._show_options(self.STATE_DECODED, 'Credential Result', options,
-                           summary, details)
+        self._render_credential_screen(
+            self.STATE_DECODED, 'ICS Decoder', 'Save', 'save')
 
     def _show_saved(self):
         try:
@@ -10033,47 +10057,9 @@ class ICSDecoderActivity(IClassSEActivity):
         legacy = ics_credentials.legacy_block(self._source_data)
         if legacy:
             self._source_data['blk7'] = legacy
-        options = [('View Details', 'details')]
-        if ics_credentials.can_write(self._source_data):
-            options.append(('Write Credential', 'write'))
-        options.extend([('Delete Credential', 'delete'), ('Back', 'back')])
-        self._show_options(self.STATE_SAVED_ACTIONS, 'Saved Credential', options,
-                           self._selected_record.get('name', 'Credential'))
-
-    def _detail_lines(self):
-        capture = self._source_data or {}
-        lines = ['SOURCE']
-        fields = (
-            ('Technology', 'source_technology'), ('Bit length', 'bit_length'),
-            ('Wiegand', 'wiedata'), ('Bits', 'bits'), ('Hex', 'hex'),
-            ('SIO PACS', 'sio_pacs'), ('SIO container', 'sio_container'),
-            ('Reported FC', 'reported_fc'),
-            ('Reported ID', 'reported_id'),
-        )
-        for label, key in fields:
-            if key in capture:
-                lines.append('{}: {}'.format(label, capture[key]))
-        lines.append('DECODED')
-        lines.append('Format: {}'.format(capture.get('format', 'Unknown/Unsupported')))
-        for label, key in (('FC', 'fc'), ('Card ID', 'id'), ('Frame', 'raw')):
-            if key in capture:
-                lines.append('{}: {}'.format(label, capture[key]))
-        legacy = capture.get('derived_legacy') or {}
-        if legacy.get('blk7'):
-            lines.extend(['LEGACY CONVERSION', 'Decoder BLK7: {}'.format(legacy['blk7'])])
-        raw = capture.get('raw_response_b64')
-        if raw:
-            text = capture.get('raw_response_text')
-            if text:
-                lines.append('RAW RESPONSE')
-                lines.extend(text.splitlines())
-            lines.append('RAW RESPONSE (BASE64)')
-            lines.append(raw)
-        return lines
-
-    def _show_details(self, origin):
-        self._details_origin = origin
-        self._show_info(self.STATE_DETAILS, 'Credential Details', self._detail_lines())
+        self._render_credential_screen(
+            self.STATE_SAVED_ACTIONS,
+            self._selected_record.get('name', 'Credential'), 'Delete', 'delete')
 
     def _show_naming(self):
         from lib.widget import KeyboardInput
@@ -10168,18 +10154,25 @@ class ICSDecoderActivity(IClassSEActivity):
             self._start_target_poll()
 
     def _render_result_state(self):
-        message = 'Write OK' if self._last_write_ok else 'Write failed'
-        if self._write_blocked_reason:
-            message = 'Target not supported'
         if self._verify_success is True:
             message = 'Verified OK'
         elif self._verify_success is False:
             message = 'Verify failed'
-        options = []
-        if self._last_write_ok:
-            options.append(('Verify', 'verify'))
-        options.extend([('Write Again', 'write_again'), ('Back', 'back')])
-        self._show_options(self.STATE_RESULT, 'Write Result', options, message)
+        elif self._write_blocked_reason:
+            message = 'Target not supported'
+        elif self._last_write_ok:
+            message = 'Write OK'
+        else:
+            message = 'Write failed'
+        if (self._write_origin == self.STATE_SAVED_ACTIONS and
+                self._selected_record is not None):
+            title = self._selected_record.get('name', 'Credential')
+            selectable_label, selectable_action = 'Delete', 'delete'
+        else:
+            title = 'ICS Decoder'
+            selectable_label, selectable_action = 'Save', 'save'
+        self._render_credential_screen(
+            self.STATE_RESULT, title, selectable_label, selectable_action, message)
 
     def _back(self):
         state = self._state
@@ -10198,11 +10191,6 @@ class ICSDecoderActivity(IClassSEActivity):
             self._show_home()
         elif state == self.STATE_SAVED_ACTIONS:
             self._show_saved()
-        elif state == self.STATE_DETAILS:
-            if self._details_origin == self.STATE_SAVED_ACTIONS:
-                self._show_saved_actions()
-            else:
-                self._show_decoded()
         elif state == self.STATE_NAMING:
             self._show_decoded()
         elif state == self.STATE_DELETE:
@@ -10234,19 +10222,6 @@ class ICSDecoderActivity(IClassSEActivity):
             self._start_read()
         elif action == 'saved':
             self._show_saved()
-        elif action == 'save':
-            self._show_naming()
-        elif action == 'details':
-            self._show_details(self._state)
-        elif action == 'write':
-            self._start_write()
-        elif action == 'delete':
-            self._show_delete_confirmation()
-        elif action == 'verify' and self._last_write_ok:
-            self._hide_menu()
-            self._do_verify()
-        elif action == 'write_again':
-            self._start_write()
         elif action == 'back':
             self._back()
 
@@ -10258,17 +10233,6 @@ class ICSDecoderActivity(IClassSEActivity):
             return
         if key == KEY_M1:
             self._back()
-            return
-        if self._state == self.STATE_DETAILS:
-            if self._info_view is not None:
-                if key == KEY_UP:
-                    self._info_view.scrollUp()
-                elif key == KEY_DOWN:
-                    self._info_view.scrollDown()
-                elif key == KEY_LEFT:
-                    self._info_view.scrollLeft()
-                elif key == KEY_RIGHT:
-                    self._info_view.scrollRight()
             return
         if self._state == self.STATE_NAMING:
             if key == KEY_M2:
@@ -10302,6 +10266,24 @@ class ICSDecoderActivity(IClassSEActivity):
             return
         if self._state == self.STATE_WRITING:
             return
+        if self._state in (self.STATE_DECODED, self.STATE_SAVED_ACTIONS,
+                           self.STATE_RESULT):
+            if key == KEY_M2:
+                if (self._state == self.STATE_RESULT and self._last_write_ok and
+                        self._verify_success is not True):
+                    self._hide_menu()
+                    self._do_verify()
+                else:
+                    import ics_credentials
+                    if ics_credentials.can_write(self._source_data or {}):
+                        self._start_write()
+            elif key == KEY_OK:
+                if self._selectable_action == 'save':
+                    self._show_naming()
+                elif (self._selectable_action == 'delete' and
+                        self._selected_record is not None):
+                    self._show_delete_confirmation()
+            return
         if self._menu is not None:
             if key == KEY_UP:
                 self._menu.prev()
@@ -10309,10 +10291,6 @@ class ICSDecoderActivity(IClassSEActivity):
             elif key == KEY_DOWN:
                 self._menu.next()
                 self._menu._redraw()
-            elif key == KEY_LEFT and self._info_view is not None:
-                self._info_view.scrollLeft()
-            elif key == KEY_RIGHT and self._info_view is not None:
-                self._info_view.scrollRight()
             elif key in (KEY_OK, KEY_M2):
                 self._activate()
 
