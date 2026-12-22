@@ -387,6 +387,87 @@ class TestFWUpdateSafetyCheck:
         act.onKeyEvent(KEY_DOWN)   # page 2
         return act
 
+    @pytest.mark.parametrize("percent, charge, allowed", [
+        ("110", "1", True), ("101", "1", True), ("100", "1", True),
+        ("50", "1", True), ("49", "1", False), ("0", "1", False),
+        ("110", "0", False), ("110", "2", False), ("110", "3", False),
+        ("111", "1", False), ("bad", "1", False),
+    ])
+    def test_start_with_gd32_replies(self, monkeypatch, percent, charge, allowed):
+        """Keep the real Start handler, safety check and serial parser together."""
+        from lib import hmi_driver
+        from middleware import pm3_flash
+
+        act = self._go_page_2()
+        monkeypatch.setattr(pm3_flash, "hmi_driver", hmi_driver)
+        for attr in ("_bat_percent", "_charging", "_charge_code", "_charge_seq", "_percent_seq"):
+            monkeypatch.setattr(hmi_driver, attr, getattr(hmi_driver, attr))
+        hmi_driver._serial_key_handle("#batpct:86")
+        hmi_driver._serial_key_handle("#charge:1")
+        replies = {"pctbat": "#batpct:" + percent, "charge": "#charge:" + charge}
+        monkeypatch.setattr(hmi_driver, "_ser_write",
+                            lambda cmd: hmi_driver._serial_key_handle(replies[cmd]))
+        with patch.object(act, "_startFlash") as start, patch.object(act._toast, "show") as toast:
+            act.onKeyEvent(KEY_M2)
+            assert start.call_count == int(allowed)
+            assert toast.call_count == int(not allowed)
+            if not allowed:
+                assert act._fw_state == act.STATE_PREFLASH
+                assert act._preflash_page == 2
+
+    @pytest.mark.parametrize("action", ["deliver", "cancel", "back", "pause", "disconnect", "low"])
+    def test_pending_power_check(self, monkeypatch, action):
+        """Exercise the threaded device path, including queued UI callbacks."""
+        import queue
+        from lib import hmi_driver
+        from middleware import pm3_flash
+
+        act = self._go_page_2()
+        pending = queue.Queue()
+        requests = []
+        main = threading.current_thread()
+        root = MagicMock()
+        root.after.side_effect = lambda delay, fn, *args: pending.put((fn, args))
+        monkeypatch.setattr(actstack, "_root", root)
+        monkeypatch.setattr(pm3_flash, "hmi_driver", hmi_driver)
+        for attr in ("_bat_percent", "_charging", "_charge_code", "_charge_seq",
+                     "_percent_seq", "_power_interrupted_at"):
+            monkeypatch.setattr(hmi_driver, attr, getattr(hmi_driver, attr))
+        monkeypatch.setitem(sys.modules, "audio", MagicMock())
+
+        def write(cmd):
+            requests.append((cmd, threading.current_thread() is main))
+            if cmd == "pctbat":
+                # Needs Tk before the battery reply can be delivered.
+                hmi_driver._serial_key_handle("CHARGING!")
+                hmi_driver._serial_key_handle("#batpct:110")
+            else:
+                hmi_driver._serial_key_handle("#charge:1")
+
+        monkeypatch.setattr(hmi_driver, "_ser_write", write)
+        with patch.object(act, "_startFlash") as start, patch.object(act._toast, "show"):
+            act.onKeyEvent(KEY_M2)
+            act.onKeyEvent(KEY_OK)
+            _, _ = pending.get(timeout=2)  # bar update from CHARGING!
+            deliver, args = pending.get(timeout=2)
+            assert requests == [("pctbat", False), ("charge", False)]
+            start.assert_not_called()
+            if action == "cancel":
+                act.onKeyEvent(KEY_M1)
+            elif action == "back":
+                act.onKeyEvent(KEY_UP)
+                act.onKeyEvent(KEY_DOWN)
+            elif action == "pause":
+                act.onPause()
+            elif action == "disconnect":
+                hmi_driver._serial_key_handle("DISCHARGIN!")
+                hmi_driver._serial_key_handle("CHARGING!")
+            elif action == "low":
+                hmi_driver._serial_key_handle("LOWBATTERY!!")
+            deliver(*args)
+            deliver(*args)
+            assert start.call_count == int(action == "deliver")
+
     @patch('middleware.pm3_flash.check_safety', return_value=(True, ''))
     def test_m2_safety_pass_starts_flash(self, mock_safety):
         """M2 on page 2 with safety pass transitions to STATE_FLASHING.

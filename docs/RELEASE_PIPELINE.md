@@ -1,5 +1,37 @@
 # Validated release pipeline
 
+## v1.2.0 device components
+
+Pull requests and release builds default to Proxmark v4.23346, commit
+`dc0110c29d320e04b37ea436ee2924901407ae72`. The scheduled build still checks the
+latest upstream tag. The device build applies [the LF2 patch](../tools/patches/lf2-client.patch)
+to that revision only. It limits slow fallback processing after an unsuccessful
+live T55 detection. The desktop clients retain the full detector.
+
+For that revision both packaging jobs first check the source-built client
+and firmware. [The selection step](../tools/pm3_validated.py) then stages
+the exact NanoPi client, Lua bundle, PM3 application ELF and manifest from
+[RC1](https://github.com/lab-401/icopy-x/issues/138#issuecomment-7831888350).
+Both the outer ZIP and inner IPK are pinned by SHA-256 before any members
+are read. A fetch error or mismatch stops the build. The app comes from the
+checkout and excludes RC1's diagnostic logging. No Flash uses the existing
+factory files and includes no Proxmark image.
+
+RC1 combines the November Open ARM application with the recovered factory
+1.0.90 FPGA configuration. Building the same upstream tag alone reproduces
+the original contact problem. For offline packaging, after assembling the
+source metadata, run `python tools/pm3_validated.py --archive /path/to/icopy-x-v1.2.0-rc.1.zip --release v1.2.0`
+before building the flash IPK. A new PM3 revision needs separate hardware
+validation before release.
+
+On the lab reader, RC1's scanner passed 22 L3 scans and 30 immediate
+LF-miss to HF transitions. [Independent testing](https://github.com/lab-401/icopy-x/issues/138#issuecomment-7941143795)
+confirmed HF detection and upgrade recovery. Two LF cards were still missed.
+The update path offers the FPGA change from the known November marker only.
+Neither bootloader is an input to this package.
+
+## Workflow overview
+
 Every PR builds both IPKs and all three desktop clients with a read-only token.
 The build resolves one immutable upstream PM3 commit, applies required patches
 fail-closed, checks the client/firmware/FPGA contract, packages companion archives,

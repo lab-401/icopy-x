@@ -1568,9 +1568,9 @@ class BatteryBar:
         """Set battery level 0-100.  Updates fill width and color.
 
         Args:
-            percent: integer 0-100.
+            percent: integer 0-100, or None for an unknown reading.
         """
-        self._percent = max(0, min(100, int(percent)))
+        self._percent = None if percent is None else max(0, min(100, int(percent)))
         if self._showing:
             self._draw()
 
@@ -1664,6 +1664,14 @@ class BatteryBar:
             width=BATTERY_PIP_WIDTH,
             tags=self._tag_pip,
         )
+
+        if self._percent is None:
+            self._canvas.create_text(
+                self._x + BATTERY_W // 2, self._y + BATTERY_H // 2,
+                text='?', fill='#FFFFFF', font=('mononoki', 7),
+                anchor='center', tags=self._tag_fill,
+            )
+            return
 
         # --- Internal fill ---
         fill_w = int(BATTERY_FILL_MAX_W * self._percent / 100)

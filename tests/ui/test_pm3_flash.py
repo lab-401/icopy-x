@@ -303,6 +303,64 @@ class TestGetImageVersion:
 # TestNeedsFlash
 # =====================================================================
 
+class TestPairedFPGAUpdate:
+    release = '30-11-2026 07:58:17'
+    candidate = 'I138-A FACTORY 50ms'
+
+    def record(self, source, goal):
+        return {'pm3_firmware_version': 'v4.23346', 'build_platform': 'PM3ICOPYX',
+                'fpga_part': '3s100evq100', 'fpga_update': {'from': source, 'to': goal}}
+
+    def running(self, marker):
+        return _parse_hw_version(
+            '  OS......... Iceman/master/v4.23346-suspect 2026-09-18 00:22:18 9ce8a4b6c\r\n'
+            ' [ FPGA ]\r\n fpga_icopyx_hf.ncd image 3s100evq100 ' + marker + '\r\n')
+
+    def test_transition_both_ways(self):
+        for source, goal in [(self.release, self.candidate), (self.candidate, self.release)]:
+            manifest = self.record(source, goal)
+            assert pm3_flash.update_required(manifest, self.running(source))
+            assert not pm3_flash.update_required(manifest, self.running(goal))
+            assert not pm3_flash.update_required(manifest, self.running('20-09-2026 11:00:22'))
+            assert not pm3_flash.update_required(manifest, self.running(source + ' other'))
+
+    def test_refuses_unknown_or_ambiguous_readers(self):
+        manifest = self.record(self.release, self.candidate)
+        version = self.running(self.release)
+        for v in [None, {}, dict(version, os='Iceman/master/v4.233460'),
+                  dict(version, nikola='v3.1'), dict(version, raw=''),
+                  dict(version, raw=version['raw'] * 2),
+                  dict(version, raw=version['raw'].replace('3s100evq100', '2s30vq100'))]:
+            assert not pm3_flash.update_required(manifest, v)
+        for change in [{'fpga_update': {}}, {'fpga_update': None}, {'build_platform': 'OTHER'},
+                       {'fpga_part': 'wrong'}, {'fpga_update': {'from': 'x', 'to': 'x'}}]:
+            assert not pm3_flash.update_required(dict(manifest, **change), version)
+
+    def test_recheck_before_stopping_client(self, manifest_file, pm3_binary):
+        app_dir, digest = manifest_file
+        record = self.record(self.release, self.candidate)
+        record['pm3_firmware_sha256'] = digest
+        record['pm3_client_sha256'] = 'wrong'
+        path = os.path.join(app_dir, 'res', 'firmware', 'pm3', 'manifest.json')
+        with open(path, 'w') as out:
+            json.dump(record, out)
+        with patch('subprocess.call') as stop, patch('subprocess.Popen') as spawn:
+            with patch('pm3_flash.get_running_version', return_value=self.running(self.release)):
+                assert needs_flash(app_dir)
+                assert not flash_firmware(app_dir)[0]
+            with patch('pm3_flash.get_running_version', return_value=self.running(self.candidate)):
+                assert not needs_flash(app_dir)
+                assert not flash_firmware(app_dir)[0]
+            stop.assert_not_called()
+            spawn.assert_not_called()
+
+    def test_checked_transfer_command(self):
+        with patch('subprocess.Popen', side_effect=OSError('mock')) as spawn:
+            _run_flash_command('/pm3', '/dev/ttyACM0', '/fullimage.elf', check_version=True)
+            assert spawn.call_args[0][0] == [
+                '/pm3', '--incognito', '-p', '/dev/ttyACM0', '--flash', '--image', '/fullimage.elf']
+
+
 class TestNeedsFlash:
     """Tests for needs_flash()."""
 
@@ -392,91 +450,35 @@ class TestNeedsFlash:
 class TestCheckSafety:
     """Tests for check_safety()."""
 
-    def test_hmi_driver_none_returns_safe(self):
-        """When hmi_driver is None, assume safe (QEMU/test environment)."""
+    def test_missing_driver_blocks_update(self):
         with patch.object(pm3_flash, 'hmi_driver', None):
-            safe, msg = check_safety()
-            assert safe is True
-            assert msg == ''
-
-    def test_battery_high_and_charging_returns_safe(self):
-        """Battery >= 50% and charging -> safe."""
-        mock_hmi = MagicMock()
-        mock_hmi.readbatpercent.return_value = 80
-        mock_hmi.requestChargeState.return_value = True
-        with patch.object(pm3_flash, 'hmi_driver', mock_hmi):
-            safe, msg = check_safety()
-            assert safe is True
-            assert msg == ''
-
-    def test_battery_exactly_50_and_charging_returns_safe(self):
-        """Battery exactly 50% and charging -> safe (boundary check)."""
-        mock_hmi = MagicMock()
-        mock_hmi.readbatpercent.return_value = 50
-        mock_hmi.requestChargeState.return_value = True
-        with patch.object(pm3_flash, 'hmi_driver', mock_hmi):
-            safe, msg = check_safety()
-            assert safe is True
-            assert msg == ''
-
-    def test_battery_low_and_charging_returns_unsafe(self):
-        """Battery < 50% and charging -> unsafe with recharge message."""
-        mock_hmi = MagicMock()
-        mock_hmi.readbatpercent.return_value = 30
-        mock_hmi.requestChargeState.return_value = True
-        with patch.object(pm3_flash, 'hmi_driver', mock_hmi):
-            safe, msg = check_safety()
-            assert safe is False
-            assert 'Battery too low' in msg
-            assert '30%' in msg
-
-    def test_battery_high_and_not_charging_returns_unsafe(self):
-        """Battery >= 50% and not charging -> unsafe with plug-in message."""
-        mock_hmi = MagicMock()
-        mock_hmi.readbatpercent.return_value = 80
-        mock_hmi.requestChargeState.return_value = False
-        with patch.object(pm3_flash, 'hmi_driver', mock_hmi):
-            safe, msg = check_safety()
-            assert safe is False
-            assert 'not plugged in' in msg
-
-    def test_battery_low_and_not_charging_returns_unsafe_brick_warning(self):
-        """Battery < 50% and not charging -> unsafe with brick warning."""
-        mock_hmi = MagicMock()
-        mock_hmi.readbatpercent.return_value = 10
-        mock_hmi.requestChargeState.return_value = False
-        with patch.object(pm3_flash, 'hmi_driver', mock_hmi):
-            safe, msg = check_safety()
-            assert safe is False
-            assert 'brick' in msg.lower() or 'too low' in msg.lower()
-            assert '10%' in msg
-
-    def test_battery_49_not_charging_hits_both_low_and_unplugged(self):
-        """Battery 49% and not charging -> hits the combined (low+unplugged) branch."""
-        mock_hmi = MagicMock()
-        mock_hmi.readbatpercent.return_value = 49
-        mock_hmi.requestChargeState.return_value = False
-        with patch.object(pm3_flash, 'hmi_driver', mock_hmi):
-            safe, msg = check_safety()
-            assert safe is False
-            # This should hit the "low battery AND not plugged in" branch
-            assert 'brick' in msg.lower()
-
-    def test_exception_reading_battery_returns_unsafe(self):
-        """Exception from hmi_driver returns unsafe with error message."""
-        mock_hmi = MagicMock()
-        mock_hmi.readbatpercent.side_effect = RuntimeError("I2C read error")
-        with patch.object(pm3_flash, 'hmi_driver', mock_hmi):
             safe, msg = check_safety()
             assert safe is False
             assert 'Cannot read' in msg
 
-    def test_exception_reading_charge_state_returns_unsafe(self):
-        """Exception from requestChargeState returns unsafe."""
-        mock_hmi = MagicMock()
-        mock_hmi.readbatpercent.return_value = 80
-        mock_hmi.requestChargeState.side_effect = OSError("GPIO error")
-        with patch.object(pm3_flash, 'hmi_driver', mock_hmi):
+    @pytest.mark.parametrize("percent, charging, expected, text", [
+        (80, True, True, ''),
+        (50, True, True, ''),
+        (30, True, False, '30%'),
+        (80, False, False, 'Charging could not be confirmed'),
+        (10, False, False, '10%'),
+        (49, False, False, '49%'),
+    ])
+    def test_power_status(self, percent, charging, expected, text):
+        with patch.object(pm3_flash, 'hmi_driver') as hmi:
+            hmi.readPowerStatus.return_value = (percent, charging)
+            safe, msg = check_safety()
+            hmi.readPowerStatus.assert_called_once_with()
+            assert safe is expected
+            if expected:
+                assert msg == ''
+            else:
+                assert text in msg
+
+    @pytest.mark.parametrize("error", [TimeoutError("no response"), OSError("serial error")])
+    def test_missing_power_response(self, error):
+        with patch.object(pm3_flash, 'hmi_driver') as hmi:
+            hmi.readPowerStatus.side_effect = error
             safe, msg = check_safety()
             assert safe is False
             assert 'Cannot read' in msg
