@@ -5,7 +5,7 @@
 - Flash restores detection of M1-4b L3 cards at contact. In [independent RC1 testing](https://github.com/lab-401/icopy-x/issues/138#issuecomment-7941143795), HF scanning also remained available after LF scans.
 - Scan Tag now lets slower LF searches finish. A complete negative scan can take about 22 seconds. A stalled T55 command stops the scan instead of starting more probes.
 - The updater checks fresh battery and charger readings. The reported GD32 error did not recur on the tester's upgrade.
-- **Known issue** ? Two LF cards still returned ?No tag found? in Scan Tag. [Issue 138](https://github.com/lab-401/icopy-x/issues/138) remains open for LF detection.
+- **LF detection remains incomplete.** Scan Tag still reported "No tag found" for two LF cards that factory 1.0.90 detected. We are tracking these cases in [issue 138](https://github.com/lab-401/icopy-x/issues/138).
 
 ### Choose one IPK
 
