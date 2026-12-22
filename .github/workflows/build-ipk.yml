@@ -487,7 +487,6 @@ jobs:
             mingw-w64-x86_64-lz4
             mingw-w64-x86_64-zlib
             mingw-w64-x86_64-openssl
-            mingw-w64-x86_64-jansson
             mingw-w64-x86_64-python
             git make pkg-config
 
@@ -500,7 +499,7 @@ jobs:
           cd /tmp/pm3
           make -j$(nproc) client \
             PLATFORM=$PM3_PLATFORM \
-            SKIPQT=1 SKIPPYTHON=1 SKIPBT=1 SKIPGD=1
+            SKIPQT=1 SKIPPYTHON=1 SKIPBT=1 SKIPGD=1 SKIPJANSSONSYSTEM=1
           file client/proxmark3.exe
           mkdir -p $GITHUB_WORKSPACE/client-out/windows
           cp client/proxmark3.exe $GITHUB_WORKSPACE/client-out/windows/
