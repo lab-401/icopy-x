@@ -7,7 +7,7 @@ import pytest
 import actstack
 import ics_credentials
 import ics_decoder
-from _constants import BTN_BAR_Y0, KEY_DOWN, KEY_LEFT, KEY_M1, KEY_M2, KEY_OK, KEY_PWR, KEY_RIGHT, KEY_UP
+from _constants import KEY_DOWN, KEY_LEFT, KEY_M1, KEY_M2, KEY_OK, KEY_PWR, KEY_RIGHT, KEY_UP
 from activity_main import ICSDecoderActivity
 from lib.actmain import MainActivity
 from tests.ui.conftest import MockCanvas
@@ -20,40 +20,6 @@ class LayerCanvas(MockCanvas):
             **{key: value for key, value in self._items.items() if key in lowered},
             **{key: value for key, value in self._items.items() if key not in lowered},
         }
-
-
-class MeasuredCanvas(MockCanvas):
-    def bbox(self, *args):
-        if len(args) == 1 and self.type(args[0]) == 'text':
-            x, y = self.coords(args[0])
-            return x, y, x + 8 * len(self.itemcget(args[0], 'text')), y + 18
-        return super().bbox(*args)
-
-
-def assert_all_info_scroll_positions(activity):
-    view = activity._info_view
-    canvas = activity.getCanvas()
-    left, top, right, bottom = view._clip_rect
-    assert (left, top, right, bottom) == (0, 40, 240, 192)
-    assert bottom < BTN_BAR_Y0
-    assert view._bottom_padding >= view._line_height
-    assert view._content_bottom <= bottom - view._line_height
-    maximum = max(0, len(view._lines) - view._max_visible)
-    reached = set()
-    for offset in range(maximum + 1):
-        view._scroll_offset = offset
-        view._redraw()
-        rows = canvas.find_withtag(view._tag_line)
-        assert len(rows) == min(view._max_visible, len(view._lines) - offset)
-        for row in rows:
-            bounds = canvas.bbox(row)
-            assert top <= bounds[1] < bounds[3] <= view._content_bottom
-            assert bounds[3] < bottom < BTN_BAR_Y0
-            reached.add(canvas.itemcget(row, 'text'))
-    assert set(view._lines) <= reached
-    if view._lines:
-        assert view._lines[-1] == canvas.itemcget(rows[-1], 'text')
-        assert canvas.bbox(rows[-1])[3] + view._bottom_padding <= bottom
 
 
 @pytest.fixture(autouse=True)
@@ -71,6 +37,11 @@ def store(tmp_path, monkeypatch):
     saved = ics_credentials.SavedCredentials(str(tmp_path / 'credentials'))
     monkeypatch.setattr(ics_credentials, 'SavedCredentials', lambda: saved)
     return saved
+
+
+CAPTURED_BLK7 = '1122334455667788'
+CAPTURE56_WIEDATA = '00000000000110101101000000000000000011001100011111000011'
+CAPTURE56_BLK7 = '01001AD0000CC7C3'
 
 
 def captured():
@@ -91,6 +62,55 @@ def validated_capture():
 
 def captured_lines():
     return [line + b'\r\n' for line in captured()['raw_response_text'].encode().splitlines()]
+
+
+def framed(body):
+    return '$A_CARD_START$\n' + body + '\n$A_CARD_STOP$'
+
+
+def capture56(wiedata=CAPTURE56_WIEDATA, fc=858, card_id=418785,
+                hex_value='001ad0000cc7c3', blk7=CAPTURE56_BLK7, include_wiedata=True,
+                include_reported=True, include_hex=True, include_blk7=True):
+    lines = ['Bit#:56']
+    if include_reported:
+        lines.append('FC#:{}'.format(fc))
+        lines.append('ID#:{}'.format(card_id))
+    if include_hex:
+        lines.append('Hex#:{}'.format(hex_value))
+    if include_blk7:
+        lines.append('Blk7#:{}'.format(blk7))
+    if include_wiedata:
+        lines.append('wiedata#:{}'.format(wiedata))
+    return ics_decoder.parse_block(framed('\n'.join(lines)))
+
+
+def nikola_capture(blk7='0000000006c804c9', hex_value='2006c804c9'):
+    return ics_decoder.parse_block(framed(
+        'Bit#:26\nFC#:100\nID#:612\nHex#:{}\nBlk7#:{}\n'
+        'wiedata#:10110010000000010011001001'.format(hex_value, blk7)))
+
+
+def table_capture(bit_length, fc_slice, id_slice, fc, card_id):
+    if bit_length == 26:
+        wiedata = format(ics_decoder.calculate_wiegand26_parity(fc, card_id), '026b')
+    else:
+        bits = ['0'] * bit_length
+        for bounds, value in ((fc_slice, fc), (id_slice, card_id)):
+            width = bounds[1] - bounds[0]
+            for offset, digit in enumerate(format(value, '0{}b'.format(width))):
+                bits[bounds[0] + offset] = digit
+        wiedata = ''.join(bits)
+    raw_value = int(wiedata, 2)
+    hex_length = ((bit_length + 7) // 8) * 2
+    body = ('Bit#:{}\nFC#:{}\nID#:{}\nwiedata#:{}\nHex#:{}\nBlk7#:{}'.format(
+        bit_length, fc, card_id, wiedata,
+        format(raw_value, '0{}X'.format(hex_length)),
+        format(raw_value | (1 << bit_length), '016X')))
+    return ics_decoder.parse_block(framed(body))
+
+
+def canvas_texts(activity):
+    return activity.getCanvas().get_all_text()
 
 
 class ScriptedSerial:
@@ -124,8 +144,138 @@ def test_h10301_parses_known_identity_and_keeps_source():
     assert (result['fc'], result['id']) == (165, 1551)
     assert result['bit_length'] == 26
     assert base64.b64decode(result['raw_response_b64']).decode() == result['raw_response_text']
+    assert result['derived_legacy']['blk7'] == CAPTURED_BLK7
+    assert result['raw_fields']['blk7'] == CAPTURED_BLK7
+
+
+def test_capture56_decodes_avigilon():
+    result = capture56()
+    assert result['status'] == 'decoded'
+    assert result['format'] == 'Avigilon (56-bit)'
+    assert (result['fc'], result['id']) == (858, 418785)
+    assert result['hex'] == '001ad0000cc7c3'
+    assert result['derived_legacy']['blk7'] == CAPTURE56_BLK7
+    assert ics_credentials.legacy_block(result) == CAPTURE56_BLK7
+    assert not ics_credentials.validated_h10301(result)
+    assert ics_credentials.can_write(result)
+
+
+def test_nikola_clean_record_decodes_h10301():
+    result = nikola_capture()
+    assert result['status'] == 'decoded'
+    assert result['format'] == 'H10301 (26-bit)'
+    assert (result['fc'], result['id']) == (100, 612)
+    assert result['hex'] == '2006c804c9'
+    assert ics_credentials.legacy_block(result) == '0000000006C804C9'
+    assert ics_credentials.validated_h10301(result)
+    assert ics_credentials.can_write(result)
+
+
+@pytest.mark.parametrize('bit_length,format_name,fc_slice,id_slice,fc,card_id', [
+    (26, 'H10301 (26-bit)', (1, 9), (9, 25), 165, 1551),
+    (34, 'Kantech/Corporate 1000 (34-bit)', (1, 17), (17, 33), 5000, 45678),
+    (35, 'Corporate 1000 (35-bit)', (1, 14), (14, 34), 2345, 765432),
+    (37, 'Corporate 1000 (37-bit)', (1, 18), (18, 36), 70000, 234567),
+    (48, 'Corporate 1000 (48-bit)', (2, 24), (24, 47), 123456, 7654321),
+    (56, 'Avigilon (56-bit)', (1, 21), (21, 55), 858, 418785),
+])
+def test_format_table_decodes_wiegand_slices(bit_length, format_name, fc_slice,
+                                             id_slice, fc, card_id):
+    result = table_capture(bit_length, fc_slice, id_slice, fc, card_id)
+    assert result['status'] == 'decoded'
+    assert result['format'] == format_name
+    assert result['bit_length'] == bit_length
+    assert (result['fc'], result['id']) == (fc, card_id)
+    assert ics_credentials.legacy_block(result) == result['blk7']
+    assert ics_credentials.can_write(result)
+
+
+def test_missing_wiedata_does_not_decode_but_preserves_legacy():
+    result = capture56(include_wiedata=False)
+    assert result['status'] == 'unsupported'
+    assert result['format'] == 'Unknown/Unsupported'
+    assert 'fc' not in result and 'id' not in result
+    assert ics_credentials.legacy_block(result) == CAPTURE56_BLK7
+
+
+def test_wiedata_length_must_equal_bit_length():
+    result = capture56(wiedata=CAPTURE56_WIEDATA[:-1])
+    assert result['status'] == 'unsupported'
+    assert 'fc' not in result and 'id' not in result
+    assert ics_credentials.legacy_block(result) == CAPTURE56_BLK7
+
+
+def test_reported_fc_mismatch_does_not_decode():
+    result = capture56(fc=857)
+    assert result['status'] == 'unsupported'
+    assert 'fc' not in result and 'id' not in result
+    assert ics_credentials.legacy_block(result) == CAPTURE56_BLK7
+
+
+def test_reported_id_mismatch_does_not_decode():
+    result = capture56(card_id=418786)
+    assert result['status'] == 'unsupported'
+    assert 'fc' not in result and 'id' not in result
+    assert ics_credentials.legacy_block(result) == CAPTURE56_BLK7
+
+
+def test_wiedata_slices_decode_without_reported_identity():
+    result = capture56(include_reported=False)
+    assert result['status'] == 'decoded'
+    assert (result['fc'], result['id']) == (858, 418785)
+
+
+def test_hex_missing_or_mismatched_never_gates_decode():
+    missing = capture56(include_hex=False)
+    assert missing['status'] == 'decoded'
+    mismatched = capture56(hex_value='ffffffffffffff')
+    assert mismatched['status'] == 'decoded'
+    assert mismatched['format'] == 'Avigilon (56-bit)'
+    assert mismatched['hex'] == 'ffffffffffffff'
+
+
+def test_blk7_missing_decodes_without_legacy():
+    result = capture56(include_blk7=False)
+    assert result['status'] == 'decoded'
+    assert (result['fc'], result['id']) == (858, 418785)
+    assert 'blk7' not in result and 'derived_legacy' not in result
+    assert ics_credentials.legacy_block(result) is None
+    assert not ics_credentials.can_write(result)
+
+
+def test_blk7_sentinel_mismatch_decodes_and_keeps_legacy_evidence():
+    mismatched_blk7 = CAPTURE56_BLK7[:-1] + '4'
+    result = capture56(blk7=mismatched_blk7)
+    assert result['status'] == 'decoded'
+    assert (result['fc'], result['id']) == (858, 418785)
+    assert result['blk7'] == mismatched_blk7
+    assert result['derived_legacy']['blk7'] == mismatched_blk7
+    assert ics_credentials.legacy_block(result) == mismatched_blk7
+    assert not ics_credentials.validated_h10301(result)
+    assert ics_credentials.can_write(result)
+
+
+def test_zero_blk7_decodes_without_hf_write():
+    result = capture56(blk7='0000000000000000')
+    assert result['status'] == 'decoded'
+    assert (result['fc'], result['id']) == (858, 418785)
+    assert 'blk7' not in result and 'derived_legacy' not in result
+    assert ics_credentials.legacy_block(result) is None
+    assert not ics_credentials.can_write(result)
+
+
+def test_unlisted_bit_length_is_unknown_and_preserves_reported_and_legacy():
+    result = ics_decoder.parse_block(framed(
+        'Bit#:40\nFC#:12\nID#:34\nwiedata#:{}\nBlk7#:1122334455667788'.format('0' * 39 + '1')))
+    assert result['status'] == 'unsupported'
+    assert result['format'] == 'Unknown 40-bit'
+    assert result['reported_fc'] == '12' and result['reported_id'] == '34'
+    assert 'fc' not in result and 'id' not in result
+    assert result['blk7'] == '1122334455667788'
     assert result['derived_legacy']['blk7'] == '1122334455667788'
-    assert result['raw_fields']['blk7'] == '1122334455667788'
+    assert ics_credentials.legacy_block(result) == '1122334455667788'
+    assert not ics_credentials.validated_h10301(result)
+    assert ics_credentials.can_write(result)
 
 
 def test_write_eligibility_requires_validated_wiegand_or_decoder_reported_blk7():
@@ -135,7 +285,7 @@ def test_write_eligibility_requires_validated_wiegand_or_decoder_reported_blk7()
     fallback = captured()
     assert fallback['status'] == 'decoded'
     assert not ics_credentials.validated_h10301(fallback)
-    assert ics_credentials.legacy_block(fallback) == '1122334455667788'
+    assert ics_credentials.legacy_block(fallback) == CAPTURED_BLK7
     assert ics_credentials.can_write(fallback)
     without_legacy = dict(fallback)
     without_legacy.pop('derived_legacy')
@@ -159,18 +309,31 @@ def test_write_eligibility_requires_validated_wiegand_or_decoder_reported_blk7()
     assert not ics_credentials.can_write(changed_legacy)
 
 
-def test_write_result_only_offers_verify_after_success(store):
+def test_write_result_screen_offers_verify_after_success(store, monkeypatch):
     activity = start()
     activity._source_data = captured()
     activity._write_blocked_reason = None
     activity._verify_success = None
     activity._last_write_ok = False
     activity._render_result_state()
-    assert 'verify' not in activity._menu_actions
-    assert activity._menu_actions == ['write_again', 'back']
+    texts = canvas_texts(activity)
+    assert activity._state == activity.STATE_RESULT
+    assert 'Write failed' in texts
+    assert 'Verify' not in texts and 'Write' in texts
+    assert activity._m2_active
+    assert 'Save' in texts and activity._menu is None
+    assert activity._menu_actions == []
     activity._last_write_ok = True
     activity._render_result_state()
-    assert activity._menu_actions == ['verify', 'write_again', 'back']
+    texts = canvas_texts(activity)
+    assert 'Write OK' in texts and 'Verify' in texts
+    assert activity._m2_active
+    calls = []
+    monkeypatch.setattr(activity, '_do_verify', lambda: calls.append('verify'))
+    activity.onKeyEvent(KEY_M2)
+    assert calls == ['verify']
+    activity.onKeyEvent(KEY_M1)
+    assert activity._state == activity.STATE_DECODED
 
 
 @pytest.mark.parametrize('origin', ['decoded', 'saved_actions'])
@@ -191,8 +354,10 @@ def test_write_again_back_preserves_original_entry_context(store, monkeypatch, o
     activity._write_blocked_reason = None
     activity._verify_success = None
     activity._render_result_state()
-    activity._menu.setSelection(activity._menu_actions.index('write_again'))
-    activity.onKeyEvent(KEY_OK)
+    assert activity._state == activity.STATE_RESULT
+    activity._last_write_ok = False
+    activity._render_result_state()
+    activity.onKeyEvent(KEY_M2)
     assert activity._state == activity.STATE_WAIT_BLANK
     assert activity._write_origin == expected
     activity.onKeyEvent(KEY_M1)
@@ -310,7 +475,7 @@ def test_save_reload_preserves_full_capture_and_duplicate_identity(store):
     assert first['source']['sio_pacs'] == capture['sio_pacs']
     assert first['source']['raw_response_b64'] == capture['raw_response_b64']
     assert first['decoded']['fc'] == 165
-    assert first['derived_legacy']['blk7'] == '1122334455667788'
+    assert first['derived_legacy']['blk7'] == CAPTURED_BLK7
     reloaded = type(store)(store.directory).all()
     assert {record['id'] for record in reloaded} == {first['id'], second['id']}
     assert all(record['capture'] == capture for record in reloaded)
@@ -324,18 +489,32 @@ def test_unsupported_capture_persists_without_write_data(store):
     assert not ics_credentials.can_write(record['capture'])
 
 
-def test_unsupported_live_and_saved_capture_have_no_write_action(store):
+def test_unsupported_live_and_saved_capture_have_no_write_action(store, monkeypatch):
     capture = ics_decoder.parse_block(
         '$A_CARD_START$\nBit#:56\nSIO_CONTAINER#:85050102030405\n$A_CARD_STOP$'
     )
     activity = start()
+    calls = []
+    monkeypatch.setattr(activity, '_start_target_poll', lambda: calls.append('poll'))
     activity._source_data = capture
     activity._show_decoded()
-    assert 'write' not in activity._menu_actions
+    texts = canvas_texts(activity)
+    assert 'Write: Save only' in texts
+    assert 'Save' in texts and 'View Details' not in texts
+    assert activity._menu is None and not activity._m2_active
+    activity.onKeyEvent(KEY_M2)
+    assert activity._state == activity.STATE_DECODED and calls == []
     record = store.save(capture, 'Raw capture')
     activity._selected_record = record
     activity._show_saved_actions()
-    assert 'write' not in activity._menu_actions
+    texts = canvas_texts(activity)
+    assert activity._state == activity.STATE_SAVED_ACTIONS
+    assert 'Raw capture' in texts
+    assert 'Write: Save only' in texts
+    assert 'Delete' in texts and 'View Details' not in texts
+    assert activity._menu is None and not activity._m2_active
+    activity.onKeyEvent(KEY_M2)
+    assert activity._state == activity.STATE_SAVED_ACTIONS and calls == []
 
 
 def test_malformed_saved_file_does_not_hide_valid_credentials(store):
@@ -344,7 +523,7 @@ def test_malformed_saved_file_does_not_hide_valid_credentials(store):
     assert [record['id'] for record in store.all()] == [valid['id']]
 
 
-def test_decode_and_details_never_start_target_poll(store, monkeypatch):
+def test_result_screen_never_starts_target_poll_until_m2_write(store, monkeypatch):
     activity = start()
     assert activity._state == activity.STATE_HOME
     calls = []
@@ -353,12 +532,12 @@ def test_decode_and_details_never_start_target_poll(store, monkeypatch):
     activity._show_decoded()
     assert activity._state == activity.STATE_DECODED and calls == []
     original = json.dumps(activity._source_data, sort_keys=True)
-    activity._menu.setSelection(2)
-    activity.onKeyEvent(KEY_OK)
-    assert activity._state == activity.STATE_DETAILS
-    assert json.dumps(activity._source_data, sort_keys=True) == original
+    for key in (KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT):
+        activity.onKeyEvent(key)
+        assert activity._state == activity.STATE_DECODED and calls == []
+        assert json.dumps(activity._source_data, sort_keys=True) == original
     activity.onKeyEvent(KEY_M1)
-    assert activity._state == activity.STATE_DECODED and calls == []
+    assert activity._state == activity.STATE_HOME and calls == []
 
 
 def test_live_read_callback_stops_on_results_without_blank_poll(store, monkeypatch, activity_workers):
@@ -384,8 +563,7 @@ def test_incompatible_target_cannot_start_writer(store, monkeypatch):
     monkeypatch.setattr(activity, '_start_target_poll', lambda: None)
     jobs = []
     monkeypatch.setattr(activity, 'startBGTask', lambda job: jobs.append(job))
-    activity._menu.setSelection(1)
-    activity.onKeyEvent(KEY_OK)
+    activity.onKeyEvent(KEY_M2)
     activity._target_type = activity.TARGET_HF_ICLASS
     activity.onKeyEvent(KEY_OK)
     assert activity._state == activity.STATE_WAIT_BLANK and jobs == []
@@ -400,7 +578,6 @@ def test_write_selection_is_only_transition_to_blank_poll(store, monkeypatch):
     activity._show_decoded()
     calls = []
     monkeypatch.setattr(activity, '_start_target_poll', lambda: calls.append('poll'))
-    activity._menu.setSelection(1)
     activity.onKeyEvent(KEY_M2)
     assert activity._state == activity.STATE_WAIT_BLANK and calls == ['poll']
     activity.onKeyEvent(KEY_M1)
@@ -416,13 +593,13 @@ def test_saved_selection_does_not_write_and_delete_needs_confirmation(store, mon
     activity._show_saved()
     activity.onKeyEvent(KEY_OK)
     assert activity._state == activity.STATE_SAVED_ACTIONS and calls == []
-    activity._menu.setSelection(2)
+    assert 'Office' in canvas_texts(activity)
+    assert 'Delete' in canvas_texts(activity)
     activity.onKeyEvent(KEY_OK)
     assert activity._state == activity.STATE_DELETE
     assert store.all()[0]['id'] == record['id']
     activity.onKeyEvent(KEY_M1)
     assert len(store.all()) == 1
-    activity._menu.setSelection(2)
     activity.onKeyEvent(KEY_OK)
     activity.onKeyEvent(KEY_M2)
     assert store.all() == []
@@ -501,78 +678,58 @@ def test_landing_highlight_follows_all_rows_on_layered_canvas(store):
     assert activity._menu.selection() == 2
 
 
-def test_long_details_scroll_both_directions_without_changing_capture(store):
-    actstack._canvas_factory = lambda: MeasuredCanvas()
+def test_capture56_result_screen_rows_and_keys(store, monkeypatch):
     activity = start()
-    capture = captured()
-    capture['sio_pacs'] = 'AB' * 140
-    capture['sio_container'] = 'CD' * 160
-    capture['raw_response_text'] = 'SOURCE\n' + 'EF' * 200
-    capture['raw_response_b64'] = base64.b64encode(capture['raw_response_text'].encode()).decode()
-    original = json.dumps(capture, sort_keys=True)
-    activity._source_data = capture
+    activity._source_data = capture56()
     activity._show_decoded()
-    activity._show_details(activity.STATE_DECODED)
-    view = activity._info_view
-    assert any(capture['sio_pacs'] in line for line in view._lines)
-    assert any(capture['sio_container'] in line for line in view._lines)
-    assert capture['raw_response_b64'] in view._lines
-    assert_all_info_scroll_positions(activity)
-    view._scroll_offset = 0
-    view._redraw()
-    for _ in range(500):
-        activity.onKeyEvent(KEY_DOWN)
-        activity.onKeyEvent(KEY_RIGHT)
-    assert view._scroll_offset == len(view._lines) - view._max_visible
-    assert view._h_offset == view._get_max_h_offset()
-    for _ in range(500):
-        activity.onKeyEvent(KEY_UP)
-        activity.onKeyEvent(KEY_LEFT)
-    assert view._scroll_offset == 0
-    assert view._h_offset == 0
-    assert json.dumps(activity._source_data, sort_keys=True) == original
+    texts = canvas_texts(activity)
+    assert activity._state == activity.STATE_DECODED
+    assert 'ICS Decoder' in texts
+    assert 'Avigilon: 56bit' in texts
+    assert 'FC: 858 ID: 418785' in texts
+    assert 'Blk7: {}'.format(CAPTURE56_BLK7) in texts
+    assert 'Write: HF legacy' in texts
+    assert 'Save' in texts and 'View Details' not in texts
+    assert activity._menu is None and activity._m2_active
+    calls = []
+    monkeypatch.setattr(activity, '_start_target_poll', lambda: calls.append('poll'))
+    activity.onKeyEvent(KEY_M2)
+    assert activity._state == activity.STATE_WAIT_BLANK and calls == ['poll']
     activity.onKeyEvent(KEY_M1)
     assert activity._state == activity.STATE_DECODED
-
-
-def test_short_information_does_not_scroll_and_result_menu_still_selects(store):
-    activity = start()
-    activity._show_info(activity.STATE_DETAILS, 'Credential Details', ['Short'])
-    for key in (KEY_DOWN, KEY_UP, KEY_RIGHT, KEY_LEFT):
-        activity.onKeyEvent(key)
-    assert activity._info_view._scroll_offset == 0
-    assert activity._info_view._h_offset == 0
-    activity._source_data = captured()
-    activity._show_decoded()
-    assert activity._info_view is not None
-    selection = activity._menu.selection()
-    activity.onKeyEvent(KEY_RIGHT)
-    assert activity._menu.selection() == selection
-    activity.onKeyEvent(KEY_DOWN)
-    assert activity._menu.selection() == selection + 1
-
-
-def test_saved_unsupported_details_keep_full_raw_capture_scrollable(store):
-    actstack._canvas_factory = lambda: MeasuredCanvas()
-    source = 'EF' * 180
-    capture = ics_decoder.parse_block(
-        '$A_CARD_START$\nBit#:56\nSIO#:' + source + '\n$A_CARD_STOP$'
-    )
-    record = store.save(capture, 'Long format')
-    activity = start()
-    activity._show_saved()
     activity.onKeyEvent(KEY_OK)
+    assert activity._state == activity.STATE_NAMING
+    activity.onKeyEvent(KEY_M1)
+    assert activity._state == activity.STATE_DECODED
+    activity.onKeyEvent(KEY_M1)
+    assert activity._state == activity.STATE_HOME
+
+
+def test_capture56_saved_credential_screen_rows_and_keys(store, monkeypatch):
+    record = store.save(capture56(), 'Front gate')
+    activity = start()
+    calls = []
+    monkeypatch.setattr(activity, '_start_target_poll', lambda: calls.append('poll'))
+    activity._selected_record = record
+    activity._show_saved_actions()
+    texts = canvas_texts(activity)
+    assert activity._state == activity.STATE_SAVED_ACTIONS
+    assert 'Front gate' in texts
+    assert 'Avigilon: 56bit' in texts
+    assert 'FC: 858 ID: 418785' in texts
+    assert 'Blk7: {}'.format(CAPTURE56_BLK7) in texts
+    assert 'Write: HF legacy' in texts
+    assert 'Delete' in texts and 'View Details' not in texts
+    assert activity._menu is None and activity._m2_active
     activity.onKeyEvent(KEY_OK)
-    assert activity._state == activity.STATE_DETAILS
-    assert capture['sio_pacs'] in '\n'.join(activity._info_view._lines)
-    assert capture['raw_response_b64'] in activity._info_view._lines
-    assert_all_info_scroll_positions(activity)
-    for _ in range(200):
-        activity.onKeyEvent(KEY_RIGHT)
-    assert activity._info_view._h_offset == activity._info_view._get_max_h_offset()
+    assert activity._state == activity.STATE_DELETE and calls == []
     activity.onKeyEvent(KEY_M1)
     assert activity._state == activity.STATE_SAVED_ACTIONS
-    assert store.all()[0] == record
+    assert len(store.all()) == 1
+    activity.onKeyEvent(KEY_M2)
+    assert activity._state == activity.STATE_WAIT_BLANK and calls == ['poll']
+    activity.onKeyEvent(KEY_M1)
+    assert activity._state == activity.STATE_SAVED_ACTIONS
 
 
 @pytest.mark.parametrize('confirmed,actual', [
@@ -825,14 +982,17 @@ def test_source_container_remains_raw_without_credential_provenance(bit_length):
     assert not ics_credentials.can_write(capture)
 
 
-def test_reported_identity_needs_matching_parity_checked_frame():
+def test_reported_identity_decodes_from_slices_but_parity_gates_lf_write():
     frame = ics_decoder.calculate_wiegand26_parity(12, 34)
     prefix = '$A_CARD_START$\nBit#:26\nFC#:12\nID#:34\nwiedata#:{}\n$A_CARD_STOP$'
     valid = ics_decoder.parse_block(prefix.format(format(frame, '026b')))
     invalid = ics_decoder.parse_block(prefix.format(format(frame ^ 1, '026b')))
     assert valid['status'] == 'decoded'
     assert (valid['fc'], valid['id']) == (12, 34)
-    assert invalid['status'] == 'unsupported'
+    assert ics_credentials.validated_h10301(valid)
+    assert invalid['status'] == 'decoded'
+    assert (invalid['fc'], invalid['id']) == (12, 34)
+    assert not ics_credentials.validated_h10301(invalid)
     assert not ics_credentials.can_write(invalid)
 
 
