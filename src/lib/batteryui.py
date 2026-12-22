@@ -22,7 +22,7 @@
 
 """Battery UI polling module -- replaces batteryui.so.
 
-Polls hmi_driver.readbatpercent() and hmi_driver.requestChargeState()
+Polls hmi_driver.readPowerStatus()
 on a background thread and pushes updates to all registered BatteryBar
 widgets via setBattery() / setCharging().
 
@@ -55,7 +55,7 @@ logger = logging.getLogger(__name__)
 # ── Module-level state (matches original .so globals) ──────────
 __BATTERY_BAR = []          # Registered BatteryBar widgets
 __BATTERY_RUN = False       # Background thread run flag
-__BATTERY_VALUE = 100       # Cached battery percent (0-100)
+__BATTERY_VALUE = None      # Unknown until the first complete poll
 __CHARGING_STATE = False    # Cached charging state
 __UPDATING = False          # Guard against concurrent updates
 __EVENT = threading.Event() # Poll interval wait handle
@@ -143,7 +143,7 @@ def notifyCharging(is_charging):
 def __run__():
     """Background polling loop.
 
-    Polls hmi_driver.readbatpercent() and requestChargeState() every 10
+    Polls hmi_driver.readPowerStatus() every 10
     seconds, then pushes updates to all registered BatteryBar widgets.
 
     Uses threading.Event.wait(10) so the thread wakes promptly when
@@ -156,15 +156,10 @@ def __run__():
         # Poll battery state from HMI driver
         try:
             import hmi_driver
-            battery = hmi_driver.readbatpercent()
-            charging = hmi_driver.requestChargeState()
-        except ImportError:
-            battery = 100
-            charging = False
+            battery, charging = hmi_driver.readPowerStatus()
         except Exception as e:
             logger.debug("batteryui: poll error: %s", e)
-            battery = __BATTERY_VALUE
-            charging = __CHARGING_STATE
+            battery, charging = None, False
 
         __BATTERY_VALUE = battery
         __CHARGING_STATE = charging
@@ -202,7 +197,7 @@ def __update_views(battery, charging):
     Removes destroyed bars from the list.
 
     Args:
-        battery: int 0-100
+        battery: int 0-100 or None if no valid status is available
         charging: bool
     """
     global __UPDATING

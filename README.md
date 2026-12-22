@@ -5,7 +5,7 @@ An Open-Source version of the iCopy-X RFID Cloner device.
 
  - Usable: A **complete** rebuild of the iCopy-X device. All device functions are included.
  - Jailbroken: Installable without needing to build individual IPKs
- - Up-to-date: Runs __latest iceman firmware__
+ - Proxmark support for the factory client and a tested Iceman build
  - Flexible: Complete plugin system + Simplified JSON-based UI system
 
 ## What this is not:
@@ -22,28 +22,18 @@ An Open-Source version of the iCopy-X RFID Cloner device.
  - Audio Off now applies to application sound playback.
 
 # Installation
-There are **two flavours** to choose from: "No Flash" and "Flash".
+Choose the package that matches your Proxmark firmware. Use the matching PC client archive from the same [release](https://github.com/lab-401/icopy-x/releases/latest).
 
- - **"No Flash"**: Full open-source system, but leaves your iCopy-X's proxmark module untouched. You can easily move back and forth between factory/vanilla middleware. However, you will be limited to circa ~2022 proxmark client + firmware.
- - **"Flash"**: Full open-source system, running latest iceman firmware + client. You'll be prompted to flash after you install the IPK. Flashing **does not touch the bootloader** - you will NOT brick your device. Likewise, the iCopy-X has protections to recover from a soft-brick.
+- **Flash** (`icopy-x-flash.ipk`) includes the Proxmark application and FPGA. For v1.2.0 the supported starting points are Open v1.1.8 Flash with the November FPGA or a reader already on the tested RC1 FPGA. Check `hw version` in PC Mode for `v4.23346` and the marker below. To migrate from factory 1.0.90 to Flash, follow the [v1.1.8 Flash installation](https://github.com/lab-401/icopy-x/releases/tag/v1.1.8) first and confirm the November marker.
+- **No Flash** (`icopy-x-noflash.ipk`) uses the factory client and leaves the factory Proxmark firmware unchanged. It does not install the FPGA fix or reverse a Flash installation.
 
-Installation is simple: 
+### Installing v1.2.0
 
- 0. Ensure that your device is up to date (1.0.90 - get it from here: https://icopyx.com/pages/update-your-icopy-x)
- 1. Download the IPK of your choice
- 2. Put your iCopy-X into PC-Mode
- 3. Delete ALL OTHER IPK files from the device
- 4. Transfer the IPK onto your device and close PC-Mode
- 5. Navigate to About > Update, and press [OK]
- 6. Device will restart
- 7. While restarting, the screen will flash and stay blank for up to 10 seconds. Don't panic!
-
-If you're using the "flash" version, there will be some extra steps:
-
- 7. Device will restart and detect that you need to flash your device. Click OK.
- 8. Read the instructions: Make sure your device has charge, make sure it's plugged in, and then Start
- 9. After flashing, your device will restart.
- 10. While restarting, the screen will stay blank for up to 10 seconds. Don't panic!
+1. Back up any custom Lua scripts and libraries. Charge above 50% and use a working charger for the update.
+2. In PC Mode move older IPKs off the SD card and copy only your chosen IPK to the root. Safely eject the drive, leave PC Mode and connect the charger.
+3. Open **About > Update** and follow the prompts. Keep the charger connected throughout the restart.
+4. With Flash, a reader reporting `30-11-2026 07:58:17` should offer **FW Update**. Select **Install**, read the screens and press **Start** once. Wait for the menu. Readers on `I138-A FACTORY 50ms` already have the fix and should skip this step. Stop on any other starting marker or a failed power check. Never unlock or update either bootloader.
+5. Verify **About** shows `v1.2.0`. For Flash, also verify `I138-A FACTORY 50ms` in `hw version`. The app version alone cannot confirm the FPGA update.
 
 ## I've installed it - everything looks the same
 
@@ -174,8 +164,8 @@ Once your device is reflashed and booting, you can apply the Open Source IPKs.
   - NexWatch
   - IDTek
   - Noralsy
-  - Original iCopy-X Gen1a tags appear to be undetectable. __This is not a bug!__ Curiously, for some reason - the device's read range is enhanced on iceman's release. You may need to have a gap of up to 2cm above the device for stable reading! Anything closer over saturates the reader/tag.
-- "Flash" version is built directly from the latest tagged release of the iceman repo. If an update changes command syntax or responses, this will break functionality on the iCopy-X device. Our goal was to get the device running on latest iceman. There's a full CI/CD build pipeline, allowing you to mix and match your own proxmark versions. However keeping the iCopy-X's compatibility layer mapped to changes in the iceman repo is up to the community.
+- v1.2.0 Flash improves M1-4b L3 detection at contact and restores HF scanning after LF misses. Some T5577 cards still give no result in Scan Tag. See [issue 138](https://github.com/lab-401/icopy-x/issues/138#issuecomment-7941143795).
+- v1.2.0 Flash uses the tested Iceman v4.23346 device client and PM3 application with the FPGA configuration from factory 1.0.90. See the [build notes](docs/RELEASE_PIPELINE.md#v120-device-components).
 - The large legacy "Flow Tests" inventory still needs case-by-case rehabilitation. Current PRs are gated by maintained host tests and exact-package QEMU critical flows for both firmware profiles; those do not imply the entire legacy inventory passes. See [validation boundaries](docs/HOST_TESTS.md) and [QEMU CI](docs/QEMU_CI.md).
 - **ICS Decoder**: See [accessory requirements and limitations](ICSDecoder.md#compatibility-and-limitations).
 

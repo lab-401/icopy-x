@@ -63,6 +63,11 @@ CODE_TAG_MULT = -3
 CODE_TAG_NO = -4
 CODE_TAG_TYPE_WRONG = -5
 
+# On a NanoPi a low-signal search also probes Motorola, COTAG and the
+# chipset. Measured searches can take 11.2 s. Timing out here skips the
+# remaining HF and T55xx checks. Keep a finite limit for a stalled client.
+LF_SEARCH_TIMEOUT_MS = 15000
+
 # ---------------------------------------------------------------------------
 # Module-level state
 # ---------------------------------------------------------------------------
@@ -361,7 +366,7 @@ def scan_lfsea():
     """
     try:
         import executor
-        ret = executor.startPM3Task('lf sea', 10000)
+        ret = executor.startPM3Task('lf sea', LF_SEARCH_TIMEOUT_MS)
         if ret == -1:
             return createExecTimeout(1)
         import lfsearch
@@ -459,6 +464,8 @@ def scan_t55xx():
     try:
         import lft55xx
         ret = lft55xx.detectT55XX()
+        if ret == lft55xx.DETECT_COMMAND_FAILED:
+            return createExecTimeout(3)
         if ret >= 0:
             # Detection succeeded — read cached info from DUMP_TEMP
             info = lft55xx.DUMP_TEMP
@@ -805,17 +812,13 @@ class Scanner:
     def _scan_all(self):
         """Run a full scan (HF + LF), blocking.
 
-        Pipeline order (spec section 6.5, verified from original_current_ui
-        progress bar widths: 23%→33%→53%→67%→83%→90%):
+        Full scan order (progress IDs are not execution order):
             1. scan_14a    (progress=0)
-            2. scan_hfsea  (progress=2)
-            3. scan_lfsea  (progress=1)
+            2. scan_lfsea  (progress=1)
+            3. scan_hfsea  (progress=2)
             4. scan_t55xx  (progress=3)
             5. scan_em4x05 (progress=4)
             6. scan_felica (progress=5)
-
-        Ground truth: original_current_ui scan_em410x shows LF tag found at
-        53% progress (state 4), confirming order is 14a→hfsea→lfsea.
 
         Between each step, _is_can_next is checked.
         Results are delivered via call_resulted callback.

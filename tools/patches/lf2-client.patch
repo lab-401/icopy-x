@@ -1,0 +1,62 @@
+diff --git a/client/src/cmdlft55xx.c b/client/src/cmdlft55xx.c
+index 7f5d4b1..12e2e1a 100644
+--- a/client/src/cmdlft55xx.c
++++ b/client/src/cmdlft55xx.c
+@@ -1082,6 +1082,8 @@ static int CmdT55xxWakeUp(const char *Cmd) {
+     return PM3_SUCCESS;
+ }
+
++static bool t55xx_detect_impl(uint8_t downlink_mode, bool print_config, uint32_t wanted_conf, uint64_t pwd, bool exhaustive);
++
+ static int CmdT55xxDetect(const char *Cmd) {
+     CLIParserContext *ctx;
+     CLIParserInit(&ctx, "lf t55xx detect",
+@@ -1191,7 +1193,7 @@ static int CmdT55xxDetect(const char *Cmd) {
+                         if (AcquireData(T55x7_PAGE0, T55x7_CONFIGURATION_BLOCK, (try_with_pwd && usepwd), password, m) == false)
+                             continue;
+
+-                        if (t55xxTryDetectModulationEx(m, T55XX_DontPrintConfig, 0, (try_with_pwd && usepwd) ? password : -1) == false)
++                        if (t55xx_detect_impl(m, T55XX_DontPrintConfig, 0, (try_with_pwd && usepwd) ? password : -1, usepwd) == false)
+                             continue;
+
+                         found = true;
+@@ -1209,7 +1211,7 @@ static int CmdT55xxDetect(const char *Cmd) {
+                     }
+
+                     if (AcquireData(T55x7_PAGE0, T55x7_CONFIGURATION_BLOCK, usepwd, password, downlink_mode)) {
+-                        found = t55xxTryDetectModulationEx(downlink_mode, T55XX_DontPrintConfig, 0, (usepwd) ? password : -1);
++                        found = t55xx_detect_impl(downlink_mode, T55XX_DontPrintConfig, 0, (usepwd) ? password : -1, usepwd);
+                     }
+                 }
+
+@@ -1913,6 +1915,10 @@ static void t55xx_ask_sweep(t55xx_conf_block_t *tests, uint8_t *hits, uint8_t do
+ }
+
+ bool t55xxTryDetectModulationEx(uint8_t downlink_mode, bool print_config, uint32_t wanted_conf, uint64_t pwd) {
++    return t55xx_detect_impl(downlink_mode, print_config, wanted_conf, pwd, true);
++}
++
++static bool t55xx_detect_impl(uint8_t downlink_mode, bool print_config, uint32_t wanted_conf, uint64_t pwd, bool exhaustive) {
+
+     t55xx_conf_block_t tests[15] = {0};
+     int bitRate = 0, clk = 0, firstClockEdge = 0;
+@@ -2071,14 +2077,16 @@ bool t55xxTryDetectModulationEx(uint8_t downlink_mode, bool print_config, uint32
+         t55xx_fallback_try(PM3_MOD_FSK, 0, 0, 0, 0, tests, &hits, downlink_mode, false);
+     }
+
+-    if (hits == 0) {
++    // The NanoPi can spend minutes fitting a failed live probe. Keep the
++    // extra sweeps and fitting for graph-buffer analysis and other callers.
++    if (hits == 0 && exhaustive) {
+         t55xx_psk_sweep(tests, &hits, downlink_mode);
+     }
+
+-    if (hits == 0) {
++    if (hits == 0 && exhaustive) {
+         t55xx_ask_sweep(tests, &hits, downlink_mode);
+     }
+
+-    if (hits == 0) {
++    if (hits == 0 && exhaustive) {
+         t55xx_detect_fallback(tests, &hits, downlink_mode);
+     }

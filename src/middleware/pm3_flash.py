@@ -205,6 +205,37 @@ def get_image_version(manifest_path):
         return None
 
 
+def update_required(manifest, running):
+    """Share the startup probe with standalone checks.
+
+    A same-version FPGA change is an explicit transition between two builds.
+    Offer it only on a known starting image. Other manifests use the OS version.
+    """
+    target = manifest.get('pm3_firmware_version')
+    if not target:
+        return False
+    running_os = (running or {}).get('os', '')
+    if 'fpga_update' not in manifest:
+        return target not in running_os
+
+    transition = manifest['fpga_update']
+    if (not isinstance(transition, dict) or not running or running.get('nikola')
+            or manifest.get('build_platform') != 'PM3ICOPYX'
+            or manifest.get('fpga_part') != '3s100evq100'
+            or not re.search(r'(?:^|/)' + re.escape(target) + r'(?=[-\s]|$)', running_os)):
+        return False
+    source = transition.get('from')
+    goal = transition.get('to')
+    if not source or not goal or source == goal:
+        return False
+    # The current client prints a separate [ FPGA ] section. Reject missing
+    # or ambiguous identification. Preserve spaces inside version markers.
+    labels = re.findall(
+        r'(?m)^[ \t]*fpga_icopyx_hf\.ncd image 3s100evq100[ \t]+([^\r\n]+)',
+        running.get('raw', ''))
+    return len(labels) == 1 and labels[0].strip() == source
+
+
 def needs_flash(app_dir):
     """Check if PM3 firmware flash is needed.
 
@@ -228,26 +259,7 @@ def needs_flash(app_dir):
         logger.debug("needs_flash: manifest has no pm3_firmware_version")
         return False
 
-    running = get_running_version()
-    if running is None:
-        # PM3 not connected -- cannot compare, assume flash needed
-        logger.info("needs_flash: PM3 not connected, assuming flash needed")
-        return True
-
-    running_os = running.get('os', '')
-    if not running_os:
-        logger.info("needs_flash: no running OS version, assuming flash needed")
-        return True
-
-    # Compare: if the target version string appears in the running OS string,
-    # they match. Otherwise flash is needed.
-    if target_version in running_os:
-        logger.info("needs_flash: versions match (%s), no flash needed", target_version)
-        return False
-
-    logger.info("needs_flash: version mismatch — running='%s', target='%s'",
-                running_os, target_version)
-    return True
+    return update_required(image_ver, get_running_version())
 
 
 # ===========================================================================
@@ -266,37 +278,28 @@ def check_safety():
             safe=False includes a descriptive error message.
     """
     if hmi_driver is None:
-        # Under QEMU/test -- no hardware to check, assume safe
-        logger.debug("check_safety: hmi_driver not available, assuming safe")
-        return (True, '')
+        return (False, "Cannot read battery status. HMI driver unavailable.")
 
     try:
-        battery = hmi_driver.readbatpercent()
-        # requestChargeState() sends "charge" to GD32 and returns the cached
-        # value. First call primes the query; brief wait lets the GD32
-        # response arrive on the serial thread; second call returns updated.
-        hmi_driver.requestChargeState()
-        time.sleep(0.5)
-        charging = hmi_driver.requestChargeState()
+        battery, charging = hmi_driver.readPowerStatus()
     except Exception as e:
         logger.error("check_safety: failed to read battery/charge state: %s", e)
         # Cannot determine safety -- report as unsafe
         return (False, "Cannot read battery status: %s" % e)
 
     low_battery = battery < BATTERY_MIN_PERCENT
-    not_plugged = not charging
+    charging_unconfirmed = not charging
 
-    if low_battery and not_plugged:
-        msg = ("Battery is too low (%d%%) and device is not plugged in... "
-               "Are you trying to brick your device?" % battery)
+    if low_battery and charging_unconfirmed:
+        msg = "Battery too low (%d%%). Charging could not be confirmed." % battery
         return (False, msg)
 
     if low_battery:
         msg = "Battery too low (%d%%). Please recharge and try later." % battery
         return (False, msg)
 
-    if not_plugged:
-        msg = "Device is not plugged in. Please plug in and try again."
+    if charging_unconfirmed:
+        msg = "Charging could not be confirmed. Check external power."
         return (False, msg)
 
     return (True, '')
@@ -396,7 +399,8 @@ def _check_bootrom_safety(cmd_str):
             )
 
 
-def _run_flash_command(pm3_bin, device, image_path, progress_cb=None, timeout=120):
+def _run_flash_command(pm3_bin, device, image_path, progress_cb=None, timeout=120,
+                       check_version=False):
     """Run the PM3 flash subprocess.
 
     Constructs and executes:
@@ -420,7 +424,10 @@ def _run_flash_command(pm3_bin, device, image_path, progress_cb=None, timeout=12
     # firmware's version_information format differs from what the new client
     # expects, causing a capabilities check failure without this flag.
     # SAFE: --force only skips version checks, does NOT touch the bootrom.
-    cmd = [pm3_bin, device, '--flash', '--force', '--image', image_path]
+    if check_version:
+        cmd = [pm3_bin, '--incognito', '-p', device, '--flash', '--image', image_path]
+    else:
+        cmd = [pm3_bin, device, '--flash', '--force', '--image', image_path]
     cmd_str = ' '.join(cmd)
 
     # Safety check -- MUST happen before any subprocess call
@@ -434,7 +441,7 @@ def _run_flash_command(pm3_bin, device, image_path, progress_cb=None, timeout=12
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            universal_newlines=True,
+            universal_newlines=True, encoding='utf-8', errors='replace',
             bufsize=1,
         )
     except OSError as e:
@@ -605,6 +612,24 @@ def flash_firmware(app_dir, progress_cb=None, dry_run=False):
     except RuntimeError as e:
         return (False, str(e))
 
+    manifest_path = os.path.join(app_dir, 'res', 'firmware', 'pm3', 'manifest.json')
+    manifest = get_image_version(manifest_path) if not dry_run else None
+    paired = manifest is not None and 'fpga_update' in manifest
+    if paired:
+        if not update_required(manifest, get_running_version()):
+            return (False, 'Cannot confirm the expected starting FPGA build')
+        with open(pm3_bin, 'rb') as binary:
+            if hashlib.sha256(binary.read()).hexdigest() != manifest.get('pm3_client_sha256'):
+                return (False, 'Unexpected PM3 client')
+
+    # Reject an invalid image before stopping the UI's client.
+    if os.path.isfile(manifest_path) and not dry_run:
+        valid, integrity_msg = verify_image_integrity(app_dir)
+        if not valid:
+            msg = "Firmware integrity check failed: %s" % integrity_msg
+            logger.error(msg)
+            return (False, msg)
+
     _progress(2, STAGE_PREPARING)
 
     # -- Step 2: Kill PM3 process --
@@ -628,16 +653,6 @@ def flash_firmware(app_dir, progress_cb=None, dry_run=False):
 
     _progress(5, STAGE_KILLING_PM3)
 
-    # -- Step 2b: Verify image integrity before flashing --
-    manifest_path = os.path.join(app_dir, 'res', 'firmware', 'pm3', 'manifest.json')
-    if os.path.isfile(manifest_path) and not dry_run:
-        valid, integrity_msg = verify_image_integrity(app_dir)
-        if not valid:
-            msg = "Firmware integrity check failed: %s" % integrity_msg
-            logger.error(msg)
-            return (False, msg)
-        logger.info("Firmware integrity verified")
-
     # -- Step 3: Run flash command --
     if not dry_run:
         logger.info("Starting flash...")
@@ -645,6 +660,7 @@ def flash_firmware(app_dir, progress_cb=None, dry_run=False):
             pm3_bin, PM3_DEVICE, image_path,
             progress_cb=_progress,
             timeout=FLASH_TIMEOUT,
+            check_version=paired,
         )
         if not success:
             msg = "Flash failed: %s" % output

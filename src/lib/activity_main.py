@@ -7808,10 +7808,16 @@ class FWUpdateActivity(BaseActivity):
         self._screens = {}
         self._flash_percent = 0
         self._fake_timer = None
+        self._power_check = None
         self._destroyed = False
         super().__init__(bundle)
 
+    def onPause(self):
+        self._power_check = None
+        super().onPause()
+
     def onDestroy(self):
+        self._power_check = None
         self._destroyed = True
         super().onDestroy()
 
@@ -7898,6 +7904,7 @@ class FWUpdateActivity(BaseActivity):
 
     def _setPreflashPage(self, page):
         """Navigate to a specific pre-flash wizard page."""
+        self._power_check = None
         self._preflash_page = page
         self._renderPreflashPage()
 
@@ -7931,12 +7938,45 @@ class FWUpdateActivity(BaseActivity):
     # ------------------------------------------------------------------
 
     def _onStartPressed(self):
-        """Handle M2 'Start' press on preflash page 2: run safety check."""
+        """Keep Tk responsive while the serial reader delivers power events."""
+        if self._destroyed or self._power_check is not None:
+            return
         try:
             from middleware import pm3_flash
         except ImportError:
             import pm3_flash
-        safe, error_msg = pm3_flash.check_safety()
+
+        # A key or charge event can make the reader call Tk's after() before
+        # the power replies arrive. Waiting here would block that same reader.
+        token = self._power_check = object()
+        root = actstack._root
+        if root is None:
+            self._onPowerChecked(token, *pm3_flash.check_safety())
+            return
+
+        def deliver(started, finished, safe, message):
+            if safe and (_time_module.monotonic() - finished > 1.0 or
+                         not pm3_flash.hmi_driver.powerStillConfirmed(
+                             started, pm3_flash.BATTERY_MIN_PERCENT)):
+                safe, message = False, "Power status changed. Check power and retry."
+            self._onPowerChecked(token, safe, message)
+
+        def check():
+            started = _time_module.monotonic()
+            result = pm3_flash.check_safety()
+            if not self._destroyed:
+                root.after(0, deliver, started, _time_module.monotonic(), *result)
+
+        import threading
+        threading.Thread(target=check, name="fw-power", daemon=True).start()
+
+    def _onPowerChecked(self, token, safe, error_msg):
+        """A cancelled or superseded request must never start a transfer."""
+        if token is not self._power_check or self._destroyed:
+            return
+        self._power_check = None
+        if self._fw_state != self.STATE_PREFLASH or self._preflash_page != 2:
+            return
         if not safe:
             if self._toast:
                 self._toast.show(error_msg, mode=Toast.MASK_CENTER,

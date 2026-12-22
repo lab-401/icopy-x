@@ -91,9 +91,9 @@ TIMEOUT = 10000
 #   - `Chip [Tt]ype` tolerates case because iceman uses lowercase `type`
 #     (cmdlft55xx.c:1837) vs legacy `Type` (capitalised).  Dropping case
 #     sensitivity removes need for a separate adapter.
-#   - `Block0\.+\s+([A-Fa-f0-9]+)` — NO `0x` prefix; iceman prints a raw
-#     hex dword after the dots.  Legacy adapter added `0x` before the
-#     refactor; the new regex is iceman-native and disregards `0x`.
+#   - Require one complete 32-bit word on the Block0 line. Iceman can
+#     print "ambiguous, one of:" followed by several candidate lines.
+#     The legacy adapter removes the 0x prefix before parsing.
 #   - `[Pp]assword\.{8,}\s+([A-Fa-f0-9]+)` — iceman `Password..........`
 #     with 10 dots; use `{8,}` to REJECT the shorter 6-dot
 #     `Password set......` line which would otherwise match this regex
@@ -105,7 +105,7 @@ TIMEOUT = 10000
 #     terminate at whitespace per `\s+`.
 _RE_CHIP_TYPE = r'Chip [Tt]ype\.+\s+(\S+)'
 _RE_MODULATE = r'Modulation\.+\s+(\S+)'
-_RE_BLOCK0 = r'Block0\.+\s+([A-Fa-f0-9]+)'
+_RE_BLOCK0 = r'Block0\.+[ \t]+([A-Fa-f0-9]{8})(?=\s|$)'
 _RE_PWD = r'[Pp]assword\.{8,}\s+([A-Fa-f0-9]+)'
 
 # Detection keyword — iceman cmdlft55xx.c:1837 lowercase `type`.
@@ -439,6 +439,11 @@ def parser_b0():
 # T55xx detect / dump / check operations
 # ===========================================================================
 
+# Existing callers use negative values for both kinds of failure. A scanner
+# may try another protocol only after the PM3 completed this command.
+DETECT_COMMAND_FAILED = -2
+
+
 def detectT55XX(key=None):
     """Detect T55xx tag using 'lf t55xx detect'.
 
@@ -446,7 +451,8 @@ def detectT55XX(key=None):
     Sends 'lf t55xx detect' (with key if provided or KEY_TEMP),
     parses response for Chip Type to confirm T55xx presence.
 
-    Returns: 0 on success, negative integer on failure.
+    Returns 0 on success, -1 for no match or DETECT_COMMAND_FAILED if the
+    executor could not confirm command completion.
     Ground truth: lfread.so::readT55XX does `ret < 0` on the return value
     of detectT55XX at line 209 (verified via TypeError when returning dict).
     detectT55XX MUST return an integer.  The parsed info dict is cached in
@@ -462,7 +468,7 @@ def detectT55XX(key=None):
             from . import executor
             from . import tagtypes
         except ImportError:
-            return -1
+            return DETECT_COMMAND_FAILED
 
     # Build command with key argument, or KEY_TEMP, or no key
     if key:
@@ -474,7 +480,7 @@ def detectT55XX(key=None):
 
     ret = executor.startPM3Task(cmd, TIMEOUT)
     if ret == -1:
-        return -1
+        return DETECT_COMMAND_FAILED
 
     # Check if Chip Type was found in response
     if not executor.hasKeyword(_KW_CHIP_TYPE):

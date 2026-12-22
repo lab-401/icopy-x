@@ -46,8 +46,8 @@ Status events:
   LOWBATTERY!!     low battery warning
 
 Battery queries:
-  Send "pctbat"    -> receive "#batpct:NNN"  (NNN = 0-100)
-  Send "rcharge"   -> receive "#charge:0" or "#charge:1"
+  Send "pctbat"    -> receive "#batpct:NNN"  (observed up to 110)
+  Send "charge"    -> receive "#charge:0", "#charge:1" or "#charge:2"
 
 """
 
@@ -66,7 +66,17 @@ _running = False         # Read loop control flag
 _key_callback = None     # Deprecated callback (use keymap.key.onKey)
 _status_callback = None  # Status event callback
 _charging = False        # Current charging state
-_bat_percent = 100       # Current battery percentage (0-100)
+_bat_percent = 100       # Legacy cache, never sufficient for an update
+_power_query = threading.Lock()
+_power_replies = threading.Condition()
+_percent_seq = 0
+_charge_seq = 0
+_power_interrupted_at = 0.0
+_charge_code = None
+# GD32 v1.4 extrapolates the last segment of its gauge curve above 100.
+# docs/RE_CHRONICLE.md, phase 6 records #batpct:110 on a full reader.
+# Use the largest verified reading as a limit, not an unbounded clamp.
+_MAX_GD32_PERCENT = 110
 _bat_vol = 0.0           # Current battery voltage
 _vcc_vol = 0.0           # Current VCC voltage
 _shutdown_flag = False   # Shutdown in progress
@@ -199,7 +209,7 @@ def run_serial_loop():
                 if raw:
                     line = raw.strip()
                     if isinstance(line, bytes):
-                        line = line.decode("utf-8", errors="ignore")
+                        line = line.decode("utf-8", errors="replace")
                     if line:
                         logger.debug("[seri]<- data received: %s", line)
                         _serial_key_handle(line)
@@ -219,6 +229,7 @@ def _serial_key_handle(keycode):
     and version/ID responses from the GD32.
     """
     global _charging, _bat_percent, _bat_vol, _vcc_vol
+    global _percent_seq, _charge_seq, _charge_code, _power_interrupted_at
     global _hmi_version, _stid
 
     if not keycode:
@@ -250,7 +261,9 @@ def _serial_key_handle(keycode):
         return
 
     if keycode == "DISCHARGIN!":
-        _charging = False
+        with _power_replies:
+            _charging = False
+            _power_interrupted_at = time.monotonic()
         if _status_callback:
             _status_callback("discharging")
         try:
@@ -265,6 +278,7 @@ def _serial_key_handle(keycode):
         return
 
     if keycode == "LOWBATTERY!!":
+        _power_interrupted_at = time.monotonic()
         logger.warning("Low battery warning")
         return
 
@@ -305,17 +319,26 @@ def _serial_key_handle(keycode):
 
     # --- Battery responses ---
     if keycode.startswith("#batpct:"):
-        try:
-            _bat_percent = int(keycode.split(":")[1])
-        except (ValueError, IndexError):
-            pass
+        raw = keycode.partition(":")[2]
+        percent = int(raw) if len(raw) <= 3 and raw.isascii() and raw.isdigit() else None
+        with _power_replies:
+            if percent is not None and percent <= _MAX_GD32_PERCENT:
+                _bat_percent = min(percent, 100)
+            else:
+                _bat_percent = None
+            _percent_seq += 1
+            _power_replies.notify_all()
         return
 
     if keycode.startswith("#charge:"):
-        try:
-            _charging = int(keycode.split(":")[1]) != 0
-        except (ValueError, IndexError):
-            pass
+        # GD32 v1.4 emits CHARGING! on the transition to 1. It can also
+        # return 2 without that transition. Only 1 confirms charging mode.
+        code = keycode.partition(":")[2]
+        with _power_replies:
+            _charge_code = code
+            _charging = code == "1"
+            _charge_seq += 1
+            _power_replies.notify_all()
         return
 
     # --- Voltage responses ---
@@ -384,8 +407,50 @@ def ledpm3():
 # Battery
 # ═══════════════════════════════════════════════════════════
 
+def readPowerStatus(timeout=1.0):
+    """Query the gauge and charge state in order, within one timeout.
+
+    Serialize display and updater polls. Condition.wait_for releases the
+    condition for the serial reader, so the separate query lock must remain
+    held across both waits. An event or an earlier poll cannot authorize Start.
+    """
+    deadline = time.monotonic() + timeout
+    if not _power_query.acquire(timeout=timeout):
+        raise TimeoutError("GD32 power query busy")
+    try:
+        return _query_power(deadline)
+    finally:
+        _power_query.release()
+
+def _query_power(deadline):
+    with _power_replies:
+        started = time.monotonic()
+        percent_seq = _percent_seq
+        _ser_write("pctbat")
+        if not _power_replies.wait_for(lambda: _percent_seq != percent_seq,
+                                       timeout=deadline - time.monotonic()):
+            raise TimeoutError("No GD32 battery reply")
+        if _bat_percent is None:
+            raise ValueError("Invalid GD32 battery reply")
+        charge_seq = _charge_seq
+        _ser_write("charge")
+        if not _power_replies.wait_for(lambda: _charge_seq != charge_seq,
+                                       timeout=deadline - time.monotonic()):
+            raise TimeoutError("No GD32 charge reply")
+        if _charge_code not in ("0", "1", "2"):
+            raise ValueError("Invalid GD32 charge reply")
+        if _bat_percent is None:
+            raise ValueError("Invalid GD32 battery reply")
+        return _bat_percent, _charge_code == "1" and _charging and _power_interrupted_at < started
+
+def powerStillConfirmed(started, minimum):
+    """Veto a previously successful check if power changed before Tk handled it."""
+    with _power_replies:
+        return (_power_interrupted_at < started and _charge_code == "1" and _charging
+                and _bat_percent is not None and _bat_percent >= minimum)
+
 def readbatpercent():
-    """Query battery percentage. Returns 0-100.
+    """Query battery percentage. Returns 0-100 or None for an invalid reply.
 
     Sends "pctbat" to GD32 and returns cached value.
     In emulation mode returns _bat_percent (default 100).
@@ -397,7 +462,7 @@ def readbatvol():
     """Query battery voltage.
 
     Ground truth: original hmi_driver.so sends "volbat" (not "readbatvol").
-    GD32 responds with "#batvol:NNN".
+    Factory GD32 v1.4 returns a constant 1234. Do not infer cell voltage.
     """
     _ser_write("volbat")
     return _bat_vol
@@ -406,7 +471,7 @@ def readvccvol():
     """Query VCC voltage.
 
     Ground truth: original hmi_driver.so sends "volvcc" (not "readvccvol").
-    GD32 responds with "#vccvol:NNN".
+    Factory GD32 v1.4 returns a constant 1234. Do not infer supply voltage.
     """
     _ser_write("volvcc")
     return _vcc_vol
@@ -415,7 +480,7 @@ def requestChargeState():
     """Query charging status. Returns bool.
 
     Ground truth: original hmi_driver.so sends "charge" (not "rcharge").
-    GD32 responds with "#charge:0" or "#charge:1".
+    Only "#charge:1" indicates charging mode. This does not measure current.
     """
     _ser_write("charge")
     return _charging

@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       pm3_tag:
-        description: 'PM3 release tag (leave empty for latest v4.x)'
+        description: 'PM3 release tag (default v4.23346, required for v1.2.0)'
         required: false
         default: ''
       release_tag:
@@ -45,6 +45,11 @@ jobs:
         run: |
           set -euo pipefail
           TAG="$REQUESTED_PM3_TAG"
+          # Keep PRs and releases on the tested revision. The drift build
+          # continues to exercise the newest upstream release every week.
+          if [ -z "$TAG" ] && [ "$GITHUB_EVENT_NAME" != schedule ]; then
+            TAG=v4.23346
+          fi
           if [ -z "$TAG" ]; then
             TAG=$(gh release view --repo RfidResearchGroup/proxmark3 \
               --json tagName --jq '.tagName')
@@ -118,6 +123,7 @@ jobs:
         env:
           ICOPYX_VERSION: ${{ inputs.release_tag != '' && inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name || '') }}
         run: |
+          python tools/pm3_validated.py --release "$ICOPYX_VERSION"
           python tools/build_ipk.py --sn UNIVERSAL --output flash.ipk
 
           python3 -c "
@@ -620,7 +626,9 @@ jobs:
       - name: Build flash IPK
         env:
           ICOPYX_VERSION: ${{ inputs.release_tag != '' && inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name || '') }}
-        run: python tools/build_ipk.py --sn UNIVERSAL --output icopy-x-flash.ipk
+        run: |
+          python tools/pm3_validated.py --release "$ICOPYX_VERSION"
+          python tools/build_ipk.py --sn UNIVERSAL --output icopy-x-flash.ipk
 
       - name: Build no-flash IPK
         env:

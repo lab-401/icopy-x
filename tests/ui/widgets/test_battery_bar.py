@@ -235,6 +235,16 @@ class TestBatteryBarFillWidth:
 
 class TestBatteryBarCharging:
 
+    def test_unknown_status_clears_full_bar_until_next_reply(self, canvas, bat):
+        bat.setCharging(True)
+        bat.setBattery(None)
+        assert len(_get_rects(canvas)) == 2  # Outline and terminal only
+        assert [t['options']['text'] for _, t in _get_text_items(canvas)] == ['?']
+        bat.setCharging(False)
+        bat.setBattery(100)
+        assert not _get_text_items(canvas)
+        assert len(_get_rects(canvas)) == 3
+
     def test_charging_indicator_shown(self, canvas):
         """setCharging(True) draws a lightning bolt text item."""
         bb = BatteryBar(canvas)

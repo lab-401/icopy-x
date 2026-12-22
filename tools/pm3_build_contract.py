@@ -79,6 +79,8 @@ def prepare_client(source, patch_dir, profile, commit):
     groups = ('fpga',) if profile == 'companion' else tuple(PATCH_GROUPS)
     applied = [apply_group(source, [patch_dir/p for p in PATCH_GROUPS[group]], group)
                for group in groups]
+    if profile == 'device' and commit == 'dc0110c29d320e04b37ea436ee2924901407ae72':
+        applied.append(apply_group(source, [patch_dir/'lf2-client.patch'], 't55-live-detection'))
     write_json(Path(source)/'.icopy-client-patches.json',
                dict(source_commit=commit, profile=profile, patches=applied))
 

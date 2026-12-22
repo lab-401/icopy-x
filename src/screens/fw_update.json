@@ -8,7 +8,7 @@
                 "content": {
                     "type": "text",
                     "lines": [
-                        {"text": "FW Update required. If you skip, the mismatched client/device versions will cause instabilities.", "size": "large"}
+                        {"text": "FW Update required. Install the Proxmark application and FPGA to avoid read instability.", "size": "large"}
                     ]
                 },
                 "buttons": {

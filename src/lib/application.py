@@ -304,16 +304,7 @@ def startApp():
                     root.after(0, _on_check_complete, False)
                     return
 
-                flash_needed = False
-                target = image_ver.get('pm3_firmware_version', '')
-                if target:
-                    if ver_info is None:
-                        flash_needed = True
-                    else:
-                        running_os = ver_info.get('os', '')
-                        if not running_os or target not in running_os:
-                            flash_needed = True
-
+                flash_needed = pm3_flash.update_required(image_ver, ver_info)
                 root.after(0, _on_check_complete, flash_needed)
             except Exception as e:
                 print('[app] post-UI PM3 check error: %s' % e, flush=True)

@@ -110,6 +110,8 @@ def reset_hmi_state():
     hd._key_callback = None
     hd._status_callback = None
     hd._charging = False
+    hd._charge_code = None
+    hd._percent_seq = hd._charge_seq = 0
     hd._bat_percent = 100
     hd._bat_vol = 0.0
     hd._vcc_vol = 0.0
@@ -295,6 +297,138 @@ class TestBattery:
 
         hd._serial_key_handle("#charge:0")
         assert hd._charging is False
+
+    @pytest.mark.parametrize("code, charging", [("0", False), ("1", True), ("2", False)])
+    def test_fresh_power_status(self, monkeypatch, code, charging):
+        from lib import hmi_driver as hd
+
+        hd._serial_key_handle("#batpct:100")
+        hd._serial_key_handle("#charge:1")
+        replies = {"pctbat": "#batpct:24", "charge": "#charge:" + code}
+        monkeypatch.setattr(hd, "_ser_write", lambda cmd: hd._serial_key_handle(replies[cmd]))
+        assert hd.readPowerStatus(timeout=0) == (24, charging)
+        assert hd._charging is charging
+
+    @pytest.mark.parametrize("raw", range(100, 111))
+    def test_full_battery_range(self, monkeypatch, raw):
+        from lib import hmi_driver as hd
+
+        hd._serial_key_handle("#batpct:49")
+        replies = {"pctbat": "#batpct:%d" % raw, "charge": "#charge:1"}
+        monkeypatch.setattr(hd, "_ser_write", lambda cmd: hd._serial_key_handle(replies[cmd]))
+        assert hd.readPowerStatus(timeout=0) == (100, True)
+        assert hd._bat_percent == 100
+
+    @pytest.mark.parametrize("pct, charge, error, reason", [
+        (None, None, TimeoutError, "No GD32 battery"),
+        ("#charge:1", "#charge:1", TimeoutError, "No GD32 battery"),
+        ("#batpct:75", None, TimeoutError, "No GD32 charge"),
+        ("#batpct:75", "CHARGING!", TimeoutError, "No GD32 charge"),
+        ("#batpct:75", "#charge:3", ValueError, "Invalid GD32 charge"),
+        ("#batpct:75", "#charge:1:bad", ValueError, "Invalid GD32 charge"),
+        *[("#batpct:" + raw, "#charge:1", ValueError, "Invalid GD32 battery")
+          for raw in ("", "111", "999", "bad", "-1", "+80", "8_0", "80:1", "1000")],
+    ])
+    def test_cached_or_incomplete_power_status(self, monkeypatch, pct, charge, error, reason):
+        from lib import hmi_driver as hd
+
+        hd._serial_key_handle("#batpct:100")
+        hd._serial_key_handle("#charge:1")
+
+        def respond(cmd):
+            line = pct if cmd == "pctbat" else charge
+            if line:
+                hd._serial_key_handle(line)
+
+        monkeypatch.setattr(hd, "_ser_write", respond)
+        with pytest.raises(error, match=reason):
+            hd.readPowerStatus(timeout=0)
+
+    def test_power_status_waits_for_serial_thread(self, monkeypatch, fake_serial):
+        """Replay the full-reader exchange recorded in RE_CHRONICLE phase 6."""
+        from lib import hmi_driver as hd
+
+        send = fake_serial.write
+
+        def respond(data):
+            send(data)
+            if data == b"pctbat\r\n":
+                fake_serial.enqueue_line("#batpct:110")
+            elif data == b"charge\r\n" and hd._percent_seq == 1:
+                fake_serial.enqueue_line("#charge:1")
+            fake_serial.enqueue_line("-> OK")
+
+        monkeypatch.setattr(fake_serial, "write", respond)
+        hd.DOpenReadThread()
+        try:
+            assert hd.readPowerStatus() == (100, True)
+            assert fake_serial.get_written_strings() == ["pctbat\r\n", "charge\r\n"]
+        finally:
+            hd.DCloseReadThread()
+
+    def test_early_charge_reply_cannot_authorize_start(self, monkeypatch):
+        from lib import hmi_driver as hd
+
+        def respond(cmd):
+            if cmd == "pctbat":
+                hd._serial_key_handle("#charge:1")
+                hd._serial_key_handle("#batpct:110")
+
+        monkeypatch.setattr(hd, "_ser_write", respond)
+        with pytest.raises(TimeoutError, match="No GD32 charge"):
+            hd.readPowerStatus(timeout=0)
+
+    def test_poller_and_updater_do_not_share_a_reply(self, monkeypatch):
+        from lib import hmi_driver as hd
+
+        sent = threading.Event()
+        writes = []
+        samples = []
+
+        def respond(cmd):
+            writes.append(cmd)
+            if len(writes) == 1:
+                sent.set()
+            else:
+                hd._serial_key_handle("#charge:1" if cmd == "charge" else "#batpct:25")
+
+        monkeypatch.setattr(hd, "_ser_write", respond)
+        poll = threading.Thread(target=lambda: samples.append(hd.readPowerStatus()))
+        poll.start()
+        try:
+            assert sent.wait(1)
+            with pytest.raises(TimeoutError, match="busy"):
+                hd.readPowerStatus(timeout=0)
+            assert writes == ["pctbat"]
+            hd._serial_key_handle("#batpct:110")
+        finally:
+            poll.join(timeout=2)
+        assert samples == [(100, True)]
+        assert hd.readPowerStatus(timeout=0) == (25, True)
+        assert writes == ["pctbat", "charge"] * 2
+
+    def test_bar_uses_current_reply_and_clears_on_failure(self, monkeypatch):
+        from lib import batteryui, hmi_driver as hd
+
+        monkeypatch.setitem(sys.modules, "hmi_driver", hd)
+        monkeypatch.setattr(batteryui, "__BATTERY_RUN", True)
+        monkeypatch.setattr(batteryui, "__BATTERY_VALUE", 86)
+        monkeypatch.setattr(batteryui, "__CHARGING_STATE", True)
+        event = threading.Event()
+        monkeypatch.setattr(batteryui, "__EVENT", event)
+        replies = iter(["#batpct:110", "#charge:1", "#batpct:bad", "#batpct:23", "#charge:2"])
+        monkeypatch.setattr(hd, "_ser_write", lambda cmd: hd._serial_key_handle(next(replies)))
+        samples = []
+
+        def receive(pct, charging):
+            samples.append((pct, charging))
+            if len(samples) == 3:
+                batteryui.pause()
+            event.set()
+
+        monkeypatch.setattr(batteryui, "_schedule_update_views", receive)
+        batteryui.__run__()
+        assert samples == [(100, True), (None, False), (23, False)]
 
 
 # ===========================================================================
