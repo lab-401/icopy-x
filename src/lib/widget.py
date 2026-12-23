@@ -1690,12 +1690,13 @@ class BatteryBar:
         if self._charging:
             cx = self._x + BATTERY_W // 2
             cy = self._y + BATTERY_H // 2
-            self._canvas.create_text(
-                cx, cy,
-                text='\u26A1',  # HIGH VOLTAGE SIGN (lightning bolt)
-                fill='#FFFFFF',
-                font=('mononoki', 7),
-                anchor='center',
+            # The bundled mononoki lacks U+26A1. Keep a dark core over the
+            # green fill and a light edge over the unfilled title bar.
+            self._canvas.create_polygon(
+                cx, cy - 4, cx + 4, cy - 4, cx + 1, cy - 1, cx + 4, cy - 1,
+                cx - 3, cy + 4, cx - 1, cy + 1, cx - 4, cy + 1,
+                fill='#101820', outline=BATTERY_OUTLINE_COLOR, width=1,
+                joinstyle='round',
                 tags=self._tag_charge,
             )
 
