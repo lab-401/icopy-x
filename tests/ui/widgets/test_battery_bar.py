@@ -239,26 +239,41 @@ class TestBatteryBarCharging:
         bat.setCharging(True)
         bat.setBattery(None)
         assert len(_get_rects(canvas)) == 2  # Outline and terminal only
+        assert not canvas.get_items_by_type('polygon')
         assert [t['options']['text'] for _, t in _get_text_items(canvas)] == ['?']
         bat.setCharging(False)
         bat.setBattery(100)
         assert not _get_text_items(canvas)
         assert len(_get_rects(canvas)) == 3
 
-    def test_charging_indicator_shown(self, canvas):
-        """setCharging(True) draws a lightning bolt text item."""
+    @pytest.mark.parametrize('level', [0, 15, 50, 99, 100])
+    def test_charging_bolt_needs_no_font(self, canvas, level):
         bb = BatteryBar(canvas)
+        bb.setBattery(level)
         bb.setCharging(True)
         bb.show()
-        texts = _get_text_items(canvas)
-        bolt_items = [t for _, t in texts if '\u26A1' in t['options'].get('text', '')]
-        assert len(bolt_items) == 1
+        assert not _get_text_items(canvas)
+        [(_, bolt)] = canvas.get_items_by_type('polygon')
+        assert createTag(bb, 'bat_charge') in bolt['tags']
+        assert bolt['options']['fill'] == '#101820'
+        assert bolt['options']['outline'] == BATTERY_OUTLINE_COLOR
+        xs, ys = bolt['coords'][::2], bolt['coords'][1::2]
+        assert BATTERY_X < min(xs) < max(xs) < BATTERY_X + BATTERY_W
+        assert BATTERY_Y < min(ys) < max(ys) < BATTERY_Y + BATTERY_H
 
-    def test_charging_indicator_hidden(self, canvas, bat):
-        """By default (not charging), no lightning bolt is drawn."""
-        texts = _get_text_items(canvas)
-        bolt_items = [t for _, t in texts if '\u26A1' in t['options'].get('text', '')]
-        assert len(bolt_items) == 0
+    def test_charging_indicator_tracks_connection(self, canvas, bat):
+        assert not canvas.get_items_by_type('polygon')
+        bat.setCharging(True)
+        bat.setBattery(99)
+        bat.setCharging(True)
+        assert len(canvas.get_items_by_type('polygon')) == 1
+        bat.setCharging(False)
+        assert not canvas.get_items_by_type('polygon')
+        assert not _get_text_items(canvas)
+        bat.setCharging(True)
+        assert len(canvas.get_items_by_type('polygon')) == 1
+        bat.hide()
+        assert not canvas.find_all()
 
 
 # =================================================================
